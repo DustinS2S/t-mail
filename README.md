@@ -59,7 +59,7 @@ Choose an email provider preset:
   2) outlook   - Outlook / Microsoft 365
   3) fastmail  - Fastmail
   ...
-[ok] Saved TMAIL_PASSWORD_GMAIL to ~/.config/tmail/.env (loaded automatically by tmail).
+[ok] Stored password securely in macOS Keychain (zero plaintext on disk).
 [ok] Saved account 'gmail' (you@gmail.com) to ~/.config/tmail/config.json
 [ok] Connection succeeded: SMTP 250 2.0.0 OK
 
@@ -101,12 +101,12 @@ Most terminal email tools force an awkward tradeoff: either **heavy TUI clients*
 
 ```mermaid
 flowchart LR
-    CLI["tmail / t-mail CLI"] --> Setup["init & doctor\nProvider Presets + .env"]
+    CLI["tmail / t-mail CLI"] --> Setup["init & doctor\nProvider Presets + Security Audit"]
     CLI --> Tools["Built-in Tooling\nContacts · Templates · Drafts · Signatures"]
     CLI --> Send["SMTP Engine (smtplib)\nPlain / HTML / Markdown + MIME Attachments"]
     CLI --> Fetch["IMAP Engine (imaplib)\nfetch · read · search · save attachments"]
 
-    Creds["Credential Resolver\n1. Shell Env → 2. Private .env (0600)\n3. password_cmd → 4. Store → 5. Prompt"] --> Send
+    Creds["Zero-Plaintext Credential Store\n1. Shell Env → 2. OS Keychain / DPAPI / Secret Service\n3. PBKDF2-600k Vault → 4. password_cmd → 5. Prompt"] --> Send
     Creds --> Fetch
 
     TLS["SSL/TLS Context\nSystem CAs + Termux CA Auto-Fallback"] --> Send
@@ -176,7 +176,7 @@ tmail doctor
 ```bash
 tmail init
 ```
-Choose a built-in provider preset, confirm SMTP/IMAP hosts, and pick how t-mail reads your password. In **`env`** mode (the default), t-mail prompts securely (hidden input) and saves your app password to its private `.env` file (`chmod 600`), so every subsequent `tmail` command works immediately without manual exports.
+Choose a built-in provider preset, confirm SMTP/IMAP hosts, and pick how t-mail stores your password. By default, t-mail uses your **OS native keyring** (**macOS Keychain**, **Windows DPAPI**, or **Linux Secret Service**) — or an **authenticated encrypted vault** on Termux / headless Linux — so zero plaintext passwords are ever written to disk.
 
 #### Built-in Provider Presets
 
@@ -365,18 +365,40 @@ t-mail was designed from day one to feel native in **Termux**:
 
 ## 🔒 Security & Credentials
 
-t-mail resolves passwords in strict priority order:
+**Zero plaintext passwords on disk by default.** t-mail ships with native OS credential storage and an authenticated encrypted vault built purely on Python's standard library:
+
+| Platform | Default Secure Backend | How It Works |
+| :--- | :--- | :--- |
+| **macOS** | **macOS Keychain** | Uses `/usr/bin/security -i` over `stdin` (password never appears in process `argv` or shell history) |
+| **Windows** | **Windows DPAPI** | Encrypts with `CryptProtectData` bound to your Windows user login (`secrets.dpapi.json`, zero plaintext) |
+| **Linux Desktop** | **Freedesktop Secret Service** | Uses `secret-tool` (GNOME Keyring / KWallet) over `stdin` |
+| **Termux / Headless Linux** | **Encrypted Vault** | **PBKDF2-HMAC-SHA256 (600,000 iterations)** + HMAC-SHA256-CTR + **Encrypt-then-MAC** (`secrets.vault.json`, `chmod 600`) |
+
+### Resolution Priority
 
 | Priority | Source | Best For |
 | :---: | :--- | :--- |
-| **1** | Shell environment variable (`TMAIL_PASSWORD_<ACCOUNT>` → `TMAIL_PASSWORD`) | CI pipelines, temporary overrides |
-| **2** | Private `.env` (`~/.config/tmail/.env`, `chmod 600`) | Default `tmail init` experience — works across sessions while keeping `config.json` secret-free |
-| **3** | External command (`password_cmd`, e.g. `pass show email/gmail`, `op read ...`) | Password manager users |
-| **4** | Stored in `config.json` (`chmod 600`, mode `store`) | Simple single-file setups |
-| **5** | Interactive hidden `getpass` prompt (mode `prompt`) | Shared machines / zero persistence |
+| **1** | Shell environment variable (`TMAIL_PASSWORD_<ACCOUNT>` → `TMAIL_PASSWORD`) | CI/CD pipelines, temporary overrides |
+| **2** | **OS Native Keyring** (`keyring` mode — default on macOS, Windows & Linux Desktop) | Zero plaintext on disk with automatic login unlock |
+| **3** | **Encrypted Vault** (`vault` mode — default on Termux & headless Linux) | Cross-platform authenticated encryption (`TMAIL_VAULT_PASS` optional per-session) |
+| **4** | **External Command** (`cmd` mode: `pass`, `1Password op`, `Bitwarden bw`, `gpg`) | Existing password manager workflows |
+| **5** | **Interactive Prompt** (`prompt` mode) | Shared machines / zero persistence |
 
-- Passwords are **never** printed in `send` confirmations, `account show`, `history.jsonl`, or error messages.
+### Security Commands
+```bash
+# Audit file permissions and verify no plaintext secrets exist on disk
+tmail doctor
+
+# Rotate or update an account's password in Keychain / DPAPI / Vault
+tmail account set-password
+
+# Migrate any older plaintext password (config.json or .env) into encrypted storage
+tmail account secure
+```
+
+- Passwords are **never** printed in `send` confirmations, `account show`, `history.jsonl`, process command lines, or error messages.
 - Passwords are resolved **before** opening SMTP/IMAP sockets so interactive prompts never cause server idle timeouts.
+- Removing an account (`tmail account remove <name>`) automatically purges its secrets from Keychain / DPAPI / Vault.
 
 ---
 
@@ -413,8 +435,9 @@ Run `tmail --help`, `tmail <command> --help`, or `tmail help [topic]` for full f
 ### Config Directory Layout
 ```text
 ~/.config/tmail/           # (%APPDATA%\tmail\ on Windows)
-├── config.json            # Account profiles & signatures (0600)
-├── .env                   # Private app passwords from `tmail init` (0600)
+├── config.json            # Account profiles & signatures — no plaintext passwords (0600)
+├── secrets.vault.json     # Authenticated encrypted vault (PBKDF2-600k + HMAC, 0600)
+├── secrets.dpapi.json     # Windows-only DPAPI user-encrypted blobs (no plaintext)
 ├── contacts.json          # Contact aliases & recipient groups
 ├── templates.json         # Saved {{variable}} templates
 ├── drafts/                # Locally saved unsent drafts (<id>.json)

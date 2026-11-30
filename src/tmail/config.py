@@ -14,6 +14,13 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from tmail.secrets_store import (
+    SecretStoreError,
+    get_keyring_secret,
+    get_vault_secret,
+    purge_all_stored_secrets,
+)
+
 
 class ConfigError(Exception):
     """Raised when configuration is missing or invalid."""
@@ -168,6 +175,10 @@ class AccountConfig:
     def effective_username(self) -> str:
         return self.username or self.email
 
+    def secret_key(self) -> str:
+        """Stable account identifier used as the key inside OS keyrings and encrypted vaults."""
+        return f"{self.name}:{self.email.lower()}"
+
     def effective_env_var(self) -> str:
         if self.password_env:
             return self.password_env
@@ -306,6 +317,28 @@ def save_env_var(key: str, value: str, config_dir: Optional[Path] = None) -> Pat
     return env_path
 
 
+def remove_env_var(key: str, config_dir: Optional[Path] = None) -> bool:
+    """Remove KEY from legacy .env file, deleting .env completely if no entries remain."""
+    target_dir = (config_dir or get_config_dir()).expanduser()
+    env_path = target_dir / ".env"
+    if not env_path.is_file():
+        return False
+    existing = load_env_file(target_dir)
+    if key not in existing:
+        return False
+    del existing[key]
+    if not existing:
+        env_path.unlink()
+        return True
+    lines = ["# t-mail local environment secrets (keep private)"]
+    for k in sorted(existing.keys()):
+        escaped = existing[k].replace("\\", "\\\\").replace('"', '\\"')
+        lines.append(f'{k}="{escaped}"')
+    env_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    ensure_private_file(env_path)
+    return True
+
+
 class ConfigStore:
     """Manages t-mail accounts and global settings stored in config.json."""
 
@@ -387,11 +420,16 @@ class ConfigStore:
         accounts = raw.get("accounts", {})
         if name not in accounts:
             return False
+        entry = dict(accounts[name])
+        entry["name"] = name
+        acct = AccountConfig.from_dict(entry)
         del accounts[name]
         if raw.get("default_account") == name:
             remaining = sorted(accounts.keys())
             raw["default_account"] = remaining[0] if remaining else ""
         self.save_raw(raw)
+        purge_all_stored_secrets(acct.secret_key(), self.config_dir)
+        remove_env_var(acct.effective_env_var(), self.config_dir)
         return True
 
     def get_signature(self, account_name: Optional[str] = None) -> str:
@@ -431,29 +469,57 @@ def resolve_password(
     account: AccountConfig,
     allow_prompt: bool = True,
     config_dir: Optional[Path] = None,
+    vault_passphrase: Optional[str] = None,
 ) -> str:
-    """Resolve account password with safe precedence and .env fallback.
+    """Resolve account password with strict security precedence.
 
     Precedence:
     1. Process environment variable (TMAIL_PASSWORD_<ACCOUNT> or TMAIL_PASSWORD)
-    2. t-mail private .env file (<config_dir>/.env)
-    3. Configured password_cmd (when mode == "cmd" or password_cmd is set)
-    4. Stored password (when mode == "store")
-    5. Interactive getpass prompt (when allow_prompt is True and stdin is a TTY)
+    2. OS native keyring (`keyring` mode: macOS Keychain / Windows DPAPI / Linux Secret Service)
+    3. Authenticated encrypted vault (`vault` mode: PBKDF2-HMAC-SHA256 + Encrypt-then-MAC)
+    4. External password manager command (`cmd` mode: e.g. `pass`, `op`, `bw`)
+    5. Legacy private .env or legacy `store` in config.json (migrate via `tmail account secure`)
+    6. Interactive hidden `getpass` prompt (when allow_prompt is True and stdin is a TTY)
     """
+    cfg_dir = (config_dir or get_config_dir()).expanduser()
     env_var = account.effective_env_var()
     for var in (env_var, "TMAIL_PASSWORD"):
         val = os.environ.get(var)
         if val:
             return normalize_secret(val, account.smtp_host)
 
-    dot_env = load_env_file(config_dir)
-    for var in (env_var, "TMAIL_PASSWORD"):
-        val = dot_env.get(var)
-        if val:
-            return normalize_secret(val, account.smtp_host)
+    mode = account.password_mode.lower()
 
-    if account.password_mode == "cmd" or (account.password_cmd and account.password_mode != "prompt"):
+    if mode == "keyring":
+        try:
+            secret = get_keyring_secret(account.secret_key(), cfg_dir)
+        except SecretStoreError as exc:
+            raise ConfigError(str(exc)) from exc
+        if secret:
+            return normalize_secret(secret, account.smtp_host)
+        raise ConfigError(
+            f"No password found in OS keyring for {account.email}. "
+            f"Run `tmail account set-password {account.name}` to save it."
+        )
+
+    if mode == "vault":
+        try:
+            secret = get_vault_secret(
+                account.secret_key(),
+                cfg_dir,
+                passphrase=vault_passphrase,
+                allow_prompt=allow_prompt,
+            )
+        except SecretStoreError as exc:
+            raise ConfigError(str(exc)) from exc
+        if secret:
+            return normalize_secret(secret, account.smtp_host)
+        raise ConfigError(
+            f"No password found in encrypted vault for {account.email}. "
+            f"Run `tmail account set-password {account.name}` to save it."
+        )
+
+    if mode == "cmd" or (account.password_cmd and mode != "prompt"):
         if not account.password_cmd:
             raise ConfigError(f"Account '{account.name}' is set to command auth but has no password_cmd.")
         try:
@@ -472,7 +538,14 @@ def resolve_password(
             raise ConfigError(f"password_cmd returned empty output for account '{account.name}'.")
         return normalize_secret(secret, account.smtp_host)
 
-    if account.password_mode == "store" and account.password:
+    if mode == "env":
+        dot_env = load_env_file(cfg_dir)
+        for var in (env_var, "TMAIL_PASSWORD"):
+            val = dot_env.get(var)
+            if val:
+                return normalize_secret(val, account.smtp_host)
+
+    if mode == "store" and account.password:
         return normalize_secret(account.password, account.smtp_host)
 
     if allow_prompt and sys.stdin.isatty():
@@ -481,5 +554,5 @@ def resolve_password(
 
     raise ConfigError(
         f"No password available for {account.email}. "
-        f"Run `tmail init` to save it to {get_env_file(config_dir)}, set {env_var}, or configure password_cmd."
+        f"Run `tmail account set-password {account.name}` or set {env_var}."
     )

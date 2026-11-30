@@ -19,8 +19,9 @@ from tmail.config import (
     get_env_file,
     get_termux_ca_bundle,
     is_termux,
+    load_env_file,
     normalize_secret,
-    save_env_var,
+    remove_env_var,
     validate_account_name,
 )
 from tmail.contacts import ContactStore
@@ -35,6 +36,14 @@ from tmail.mailer import (
     format_preview,
     send_email,
     test_smtp_connection,
+)
+from tmail.secrets_store import (
+    SecretStoreError,
+    detect_os_keyring_backend,
+    os_keyring_label,
+    store_keyring_secret,
+    store_vault_secret,
+    vault_file_path,
 )
 from tmail.templates import TemplateStore, parse_var_pairs
 from tmail.ui import bold, cyan, dim, err, format_size, format_table, info, ok, warn
@@ -59,6 +68,19 @@ def _prompt(label: str, default: str = "", required: bool = False) -> str:
         if not required:
             return ""
         print(f"{label} is required.")
+
+
+def _prompt_new_vault_passphrase() -> str:
+    while True:
+        p1 = getpass.getpass("Create vault passphrase (hidden): ")
+        if len(p1) < 8:
+            warn("Use at least 8 characters for your vault passphrase.")
+            continue
+        p2 = getpass.getpass("Confirm vault passphrase (hidden): ")
+        if p1 != p2:
+            warn("Passphrases did not match. Try again.")
+            continue
+        return p1
 
 
 def _truncate(text: str, width: int) -> str:
@@ -122,47 +144,66 @@ def cmd_init(args: argparse.Namespace) -> int:
 
     username = _prompt("Username", default=email_addr, required=True)
 
-    print("\nHow should t-mail get your password / app password?")
-    print("  1) env    - Save in private .env / read from environment variable (recommended)")
-    print("  2) cmd    - Run a command (e.g. `pass show email/gmail`)")
-    print("  3) store  - Save in config.json (chmod 600 on Linux/Termux)")
-    print("  4) prompt - Ask interactively every time you send/fetch")
-    mode_map = {"1": "env", "2": "cmd", "3": "store", "4": "prompt"}
+    keyring_backend = detect_os_keyring_backend()
+    print("\nHow should t-mail store your password / app password?")
+    if keyring_backend:
+        print(f"  1) keyring - {os_keyring_label(keyring_backend)} (recommended, zero plaintext on disk)")
+        print("  2) vault   - Passphrase-encrypted vault (PBKDF2-SHA256 600k + HMAC, chmod 600)")
+        print("  3) cmd     - External password manager (`pass`, `op`, `bw`, `gpg`)")
+        print("  4) env     - Process environment variable only (no password saved to disk)")
+        print("  5) prompt  - Never store; ask interactively every time")
+        mode_map = {"1": "keyring", "2": "vault", "3": "cmd", "4": "env", "5": "prompt"}
+        valid_modes = ("keyring", "vault", "cmd", "env", "prompt")
+        default_mode = "keyring"
+        prompt_label = "Choose password mode (1-5 or keyring/vault/cmd/env/prompt)"
+    else:
+        print("  1) vault   - Passphrase-encrypted vault (recommended, PBKDF2-SHA256 600k + HMAC, chmod 600)")
+        print("  2) cmd     - External password manager (`pass`, `op`, `bw`, `gpg`)")
+        print("  3) env     - Process environment variable only (no password saved to disk)")
+        print("  4) prompt  - Never store; ask interactively every time")
+        mode_map = {"1": "vault", "2": "cmd", "3": "env", "4": "prompt"}
+        valid_modes = ("vault", "cmd", "env", "prompt")
+        default_mode = "vault"
+        prompt_label = "Choose password mode (1-4 or vault/cmd/env/prompt)"
+
     while True:
-        raw_mode = _prompt("Choose password mode (1-4 or env/cmd/store/prompt)", default="env").lower()
+        raw_mode = _prompt(prompt_label, default=default_mode).lower()
         password_mode = mode_map.get(raw_mode, raw_mode)
-        if password_mode in ("env", "cmd", "store", "prompt"):
+        if password_mode in valid_modes:
             break
-        warn("Invalid choice. Enter 1, 2, 3, 4 or env / cmd / store / prompt (do not type your password here).")
+        warn(f"Invalid choice. Enter one of: {', '.join(valid_modes)} (do not type your password here).")
 
     password_env = ""
     password_cmd = ""
-    password = ""
     just_entered_secret: Optional[str] = None
     temp_acct = AccountConfig(name=account_name, email=email_addr, smtp_host=smtp_host)
 
-    if password_mode == "env":
-        password_env = _prompt("Environment variable name", default=temp_acct.effective_env_var())
-        entered_secret = getpass.getpass(
-            f"Enter app password / password for {email_addr} (saved to private .env, leave blank to skip): "
-        )
+    if password_mode == "keyring":
+        entered_secret = getpass.getpass(f"App password / password for {email_addr} (hidden): ")
         cleaned_secret = normalize_secret(entered_secret, smtp_host)
-        if cleaned_secret:
-            just_entered_secret = cleaned_secret
-            env_path = save_env_var(password_env, cleaned_secret, config_dir=store.config_dir)
-            ok(f"Saved {password_env} to {env_path} (loaded automatically by tmail).")
-        else:
-            if sys.platform == "win32":
-                info(f"Set it later in PowerShell: $env:{password_env}='your-app-password'")
-            else:
-                info(f"Export it later in your shell profile: export {password_env}='your-app-password'")
+        if not cleaned_secret:
+            raise ConfigError("Password cannot be empty for keyring mode.")
+        backend_used = store_keyring_secret(temp_acct.secret_key(), cleaned_secret, store.config_dir)
+        just_entered_secret = cleaned_secret
+        ok(f"Stored password securely in {os_keyring_label(backend_used)} (zero plaintext on disk).")
+    elif password_mode == "vault":
+        entered_secret = getpass.getpass(f"App password / password for {email_addr} (hidden): ")
+        cleaned_secret = normalize_secret(entered_secret, smtp_host)
+        if not cleaned_secret:
+            raise ConfigError("Password cannot be empty for vault mode.")
+        vault_pass = _prompt_new_vault_passphrase()
+        vpath = store_vault_secret(temp_acct.secret_key(), cleaned_secret, vault_pass, store.config_dir)
+        just_entered_secret = cleaned_secret
+        ok(f"Encrypted password saved to {vpath} (PBKDF2-HMAC-SHA256 600k + Encrypt-then-MAC).")
+        info("Tip: export TMAIL_VAULT_PASS in a shell session if you want to skip the unlock prompt.")
     elif password_mode == "cmd":
         password_cmd = _prompt("Command that prints password to stdout", required=True)
-    elif password_mode == "store":
-        entered_secret = getpass.getpass(f"App password / password for {email_addr}: ")
-        password = normalize_secret(entered_secret, smtp_host)
-        just_entered_secret = password or None
-        warn("Password saved in config.json. Keep this file private (0600 on Unix/Termux).")
+    elif password_mode == "env":
+        password_env = _prompt("Environment variable name", default=temp_acct.effective_env_var())
+        if sys.platform == "win32":
+            info(f"Set it in PowerShell: $env:{password_env}='your-app-password'")
+        else:
+            info(f"Export it in your shell: export {password_env}='your-app-password'")
 
     account = AccountConfig(
         name=account_name,
@@ -178,7 +219,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         password_mode=password_mode,
         password_env=password_env,
         password_cmd=password_cmd,
-        password=password,
+        password="",
     )
 
     make_default = args.default or not store.list_accounts()
@@ -601,6 +642,84 @@ def cmd_account(args: argparse.Namespace) -> int:
         ok(f"Account '{acct.name}' ({acct.email}) OK: {result}")
         return 0
 
+    if action == "set-password":
+        acct = store.get_account(args.name)
+        use_vault = bool(getattr(args, "vault", False))
+        keyring_backend = detect_os_keyring_backend()
+        target_mode = "vault" if (use_vault or not keyring_backend) else "keyring"
+
+        entered = getpass.getpass(f"New app password / password for {acct.email} (hidden): ")
+        cleaned = normalize_secret(entered, acct.smtp_host)
+        if not cleaned:
+            raise ConfigError("Password cannot be empty.")
+
+        if target_mode == "keyring":
+            backend_used = store_keyring_secret(acct.secret_key(), cleaned, store.config_dir)
+            acct.password_mode = "keyring"
+            acct.password = ""
+            store.save_account(acct)
+            remove_env_var(acct.effective_env_var(), store.config_dir)
+            ok(f"Updated password for {acct.email} in {os_keyring_label(backend_used)}.")
+        else:
+            vault_pass = _prompt_new_vault_passphrase()
+            vpath = store_vault_secret(acct.secret_key(), cleaned, vault_pass, store.config_dir)
+            acct.password_mode = "vault"
+            acct.password = ""
+            store.save_account(acct)
+            remove_env_var(acct.effective_env_var(), store.config_dir)
+            ok(f"Updated encrypted password for {acct.email} in {vpath}.")
+        return 0
+
+    if action == "secure":
+        accounts = [store.get_account(args.name)] if args.name else store.list_accounts()
+        if not accounts:
+            info("No accounts configured.")
+            return 0
+        use_vault = bool(getattr(args, "vault", False))
+        keyring_backend = detect_os_keyring_backend()
+        target_mode = "vault" if (use_vault or not keyring_backend) else "keyring"
+        dot_env = load_env_file(store.config_dir)
+        vault_pass: Optional[str] = None
+        migrated = 0
+
+        for acct in accounts:
+            legacy_secret = ""
+            source = ""
+            if acct.password:
+                legacy_secret = normalize_secret(acct.password, acct.smtp_host)
+                source = "config.json"
+            elif acct.effective_env_var() in dot_env:
+                legacy_secret = normalize_secret(dot_env[acct.effective_env_var()], acct.smtp_host)
+                source = ".env"
+            elif "TMAIL_PASSWORD" in dot_env and acct.password_mode == "env":
+                legacy_secret = normalize_secret(dot_env["TMAIL_PASSWORD"], acct.smtp_host)
+                source = ".env"
+
+            if not legacy_secret:
+                continue
+
+            if target_mode == "keyring":
+                backend_used = store_keyring_secret(acct.secret_key(), legacy_secret, store.config_dir)
+                acct.password_mode = "keyring"
+                acct.password = ""
+                store.save_account(acct)
+                remove_env_var(acct.effective_env_var(), store.config_dir)
+                ok(f"Migrated {acct.email} from plaintext {source} -> {os_keyring_label(backend_used)}.")
+            else:
+                if vault_pass is None:
+                    vault_pass = _prompt_new_vault_passphrase()
+                vpath = store_vault_secret(acct.secret_key(), legacy_secret, vault_pass, store.config_dir)
+                acct.password_mode = "vault"
+                acct.password = ""
+                store.save_account(acct)
+                remove_env_var(acct.effective_env_var(), store.config_dir)
+                ok(f"Migrated {acct.email} from plaintext {source} -> encrypted vault ({vpath}).")
+            migrated += 1
+
+        if migrated == 0:
+            ok("No plaintext passwords found to migrate. Your accounts are already clean.")
+        return 0
+
     return 1
 
 
@@ -871,23 +990,46 @@ def cmd_history(args: argparse.Namespace) -> int:
 def cmd_doctor(args: argparse.Namespace) -> int:
     store = ConfigStore()
     env_file = get_env_file(store.config_dir)
+    v_file = vault_file_path(store.config_dir)
     print(bold(f"t-mail v{__version__} diagnostics"))
-    print(f"Python:      {sys.version.split()[0]} ({sys.executable})")
-    print(f"Platform:    {sys.platform} (Termux: {'yes' if is_termux() else 'no'})")
+    print(f"Python:         {sys.version.split()[0]} ({sys.executable})")
+    print(f"Platform:       {sys.platform} (Termux: {'yes' if is_termux() else 'no'})")
+    print(f"Secret backend: {os_keyring_label()}")
     ca_bundle = get_termux_ca_bundle()
     if is_termux():
-        print(f"Termux CA:   {ca_bundle or 'not found (install ca-certificates)'}")
-    print(f"Config dir:  {store.config_dir}")
-    print(f"Config file: {store.config_file} ({'exists' if store.config_file.exists() else 'not created yet'})")
-    print(f"Env file:    {env_file} ({'exists' if env_file.exists() else 'not created yet'})")
+        print(f"Termux CA:      {ca_bundle or 'not found (install ca-certificates)'}")
+    print(f"Config dir:     {store.config_dir}")
+    print(f"Config file:    {store.config_file} ({'exists' if store.config_file.exists() else 'not created yet'})")
+    if v_file.exists():
+        print(f"Encrypted vault:{' '}{v_file} (exists)")
 
-    for path in (store.config_file, env_file):
+    security_warnings = 0
+    for path in (store.config_file, v_file, env_file):
         perm_warn = check_file_permissions(path)
         if perm_warn:
             warn(perm_warn)
+            security_warnings += 1
 
     accounts = store.list_accounts()
-    print(f"Accounts:    {len(accounts)} configured (default: {store.get_default_account_name() or 'none'})")
+    print(f"Accounts:       {len(accounts)} configured (default: {store.get_default_account_name() or 'none'})")
+
+    for acct in accounts:
+        if acct.password:
+            warn(
+                f"Account '{acct.name}' ({acct.email}) has a plaintext password in config.json. "
+                f"Run `tmail account secure {acct.name}` to move it to encrypted storage."
+            )
+            security_warnings += 1
+
+    if env_file.exists() and load_env_file(store.config_dir):
+        warn(
+            f"Legacy plaintext .env file detected at {env_file}. "
+            "Run `tmail account secure` to migrate secrets to encrypted storage and delete .env."
+        )
+        security_warnings += 1
+
+    if security_warnings == 0:
+        ok("Security audit passed — no plaintext passwords on disk.")
 
     if args.test_smtp:
         if not accounts:
@@ -898,7 +1040,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             try:
                 res = test_smtp_connection(acct, allow_prompt=False)
                 ok(f"{acct.email}: {res}")
-            except (MailError, ConfigError) as exc:
+            except (MailError, ConfigError, SecretStoreError) as exc:
                 err(f"{acct.email}: {exc}")
                 failed = True
         return 1 if failed else 0
@@ -1080,6 +1222,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_acct_rm.add_argument("name", help="Account profile name")
     p_acct_test = sub_acct.add_parser("test", help="Test SMTP connection and login")
     p_acct_test.add_argument("name", nargs="?", help="Account name (default if omitted)")
+    p_acct_pw = sub_acct.add_parser("set-password", help="Securely store or rotate an account's password")
+    p_acct_pw.add_argument("name", nargs="?", help="Account name (default if omitted)")
+    p_acct_pw.add_argument("--vault", action="store_true", help="Store in passphrase-encrypted vault instead of OS keyring")
+    p_acct_sec = sub_acct.add_parser("secure", help="Migrate any legacy plaintext passwords into encrypted storage")
+    p_acct_sec.add_argument("name", nargs="?", help="Account name (all accounts if omitted)")
+    p_acct_sec.add_argument("--vault", action="store_true", help="Migrate into passphrase-encrypted vault")
     p_acct.set_defaults(func=cmd_account)
 
     # contact
@@ -1222,7 +1370,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     try:
         return int(args.func(args))
-    except (ConfigError, MailError, FetchError, ValueError, RuntimeError) as exc:
+    except (ConfigError, MailError, FetchError, SecretStoreError, ValueError, RuntimeError) as exc:
         err(str(exc))
         return 1
     except KeyboardInterrupt:

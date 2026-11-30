@@ -12,7 +12,7 @@ MAIN_DESCRIPTION = (
 
 MAIN_EPILOG = """\
 Quick Start:
-  1. Setup an account (SMTP + IMAP + private .env):
+  1. Setup an account (SMTP + IMAP + OS Keychain / Encrypted Vault):
        tmail init
 
   2. Fetch & read your latest emails:
@@ -45,6 +45,7 @@ Environment Variables:
   TMAIL_CONFIG_DIR             Override config directory (~/.config/tmail or %APPDATA%\\tmail)
   TMAIL_PASSWORD_<ACCOUNT>     Override password for a specific account profile
   TMAIL_PASSWORD               Fallback password environment variable
+  TMAIL_VAULT_PASS             Optional passphrase to unlock encrypted vault in a session
   TMAIL_EDITOR / EDITOR        Preferred text editor for --edit (e.g. nano, vim)
   NO_COLOR                     Disable ANSI terminal colors
 """
@@ -57,8 +58,10 @@ Examples:
   tmail init --no-test                 Save config without running the SMTP test
 
 Notes:
-  - Choosing mode 1 (env) prompts securely and saves your app password to t-mail's
-    private .env file (chmod 600 on Linux/macOS/Termux), loaded automatically on every run.
+  - By default, t-mail stores passwords in your OS native keyring (macOS Keychain,
+    Windows DPAPI, or Linux Secret Service) with zero plaintext on disk.
+  - On Termux or headless Linux, t-mail uses an authenticated encrypted vault
+    (PBKDF2-HMAC-SHA256 600,000 iterations + Encrypt-then-MAC, chmod 600).
   - Gmail accounts require 2-Step Verification + a 16-character App Password from:
     https://myaccount.google.com/apppasswords (spaces are stripped automatically).
 """,
@@ -122,8 +125,9 @@ Examples:
   tmail account use work               Switch default account to 'work'
   tmail account show work              Inspect settings for 'work' (passwords redacted)
   tmail account test                   Test SMTP connection & login for default account
-  tmail account test work              Test SMTP connection & login for 'work'
-  tmail account remove old             Delete the 'old' account profile
+  tmail account set-password           Rotate/update password in OS Keychain or encrypted vault
+  tmail account secure                 Migrate any legacy plaintext passwords into encrypted storage
+  tmail account remove old             Delete the 'old' account profile and purge its secrets
 """,
     "contact": """\
 Examples:
@@ -239,8 +243,9 @@ CONFIG & FILES
   Override anytime:    TMAIL_CONFIG_DIR=/custom/path
 
   Inside config dir:
-    config.json        Accounts & signatures (chmod 600 on POSIX/Termux)
-    .env               Saved app passwords from `tmail init` (chmod 600)
+    config.json        Accounts & signatures — never stores plaintext passwords (chmod 600)
+    secrets.vault.json Authenticated encrypted vault (PBKDF2-600k + HMAC, chmod 600)
+    secrets.dpapi.json Windows-only DPAPI user-bound encrypted secrets (zero plaintext)
     contacts.json      Aliases & groups
     templates.json     Reusable templates
     drafts/<id>.json   Saved unsent drafts
@@ -304,10 +309,16 @@ or `tmail <command> --help` for deeper details.
 PASSWORD RESOLUTION ORDER (highest priority first)
 --------------------------------------------------
   1. Process env var:  TMAIL_PASSWORD_<ACCOUNT>  (then TMAIL_PASSWORD)
-  2. Private .env:     <config_dir>/.env         (written by `tmail init` in env mode)
-  3. External command: password_cmd              (e.g. `pass show email/gmail`)
-  4. Stored password:  config.json               (only if mode = store, chmod 600)
+  2. OS Keyring:       macOS Keychain / Windows DPAPI / Linux Secret Service (`keyring` mode)
+  3. Encrypted Vault:  secrets.vault.json (`vault` mode, PBKDF2-HMAC-SHA256 600k + Encrypt-then-MAC)
+  4. External command: password_cmd              (e.g. `pass show email/gmail`)
   5. Interactive TTY:  hidden getpass prompt
+
+MIGRATING LEGACY PLAINTEXT PASSWORDS
+------------------------------------
+  Run `tmail account secure` to migrate any older plaintext password from
+  config.json or .env straight into your OS Keychain / DPAPI / encrypted vault
+  and delete the plaintext copy. Run `tmail doctor` to verify.
 
 PROVIDER PRESETS
 ----------------
