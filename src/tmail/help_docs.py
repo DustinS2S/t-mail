@@ -112,12 +112,85 @@ Notes:
 """,
     "read": """\
 Examples:
-  tmail read 1042                      Read full email #1042 without marking it as read
-  tmail read 1042 --mark-read          Read email #1042 and mark it as read on the server
-  tmail read 1042 --save-attachments   Download attachments into the current directory
-  tmail read 1042 --save-attachments ./downloads
-  tmail read 1042 -f "[Gmail]/Sent Mail"
-  tmail read 1042 --json               Output full parsed email as JSON
+  tmail read 1                         Read #1 from your last `tmail fetch` (or pass full UID)
+  tmail read 1042 --mark-read          Read UID 1042 and mark it as read on the server
+  tmail read 1 --save-attachments ./downloads
+  tmail read 1 --json                  Output full parsed email as JSON
+""",
+    "reply": """\
+Examples:
+  tmail reply 1 -m "Thanks, got it!"   Reply to #1 from last fetch (preserves thread headers)
+  tmail reply 1 --all --edit           Reply-all inside $EDITOR with quoted original message
+  tmail reply 1042 -m "See attached" -a updated.pdf
+  tmail reply 1 --dry-run              Preview threaded reply before sending
+""",
+    "forward": """\
+Examples:
+  tmail forward 1 -t bob@example.com   Forward #1 (automatically includes original attachments)
+  tmail forward 1 -t team -m "FYI — see below" --no-original-attachments
+  tmail forward 1 --edit               Edit forwarded message & recipients in $EDITOR
+""",
+    "mark": """\
+Examples:
+  tmail mark 1 2 3 --read              Mark fetched messages #1, #2, #3 as read
+  tmail mark 1 --unread --star         Mark #1 unread and star it
+  tmail mark 1042 --unstar             Remove star from UID 1042
+""",
+    "move": """\
+Examples:
+  tmail move 1 2 -d Work               Move #1 and #2 to folder 'Work'
+  tmail move 1042 -d "[Gmail]/Trash"   Move UID 1042 to another mailbox
+""",
+    "archive": """\
+Examples:
+  tmail archive 1 2 3                  Archive #1, #2, #3 (auto-detects Archive / All Mail)
+  tmail archive 1 --dest Archives/2026 Archive to a custom folder
+""",
+    "delete": """\
+Examples:
+  tmail delete 1 2                     Safely move #1 and #2 to Trash
+  tmail delete 1 --permanent           Permanently delete & expunge (cannot be undone)
+""",
+    "watch": """\
+Examples:
+  tmail watch                          Poll INBOX every 30s and print newly arriving mail
+  tmail watch --interval 15 --notify   Notify via Termux / macOS / Linux native notifications
+  tmail watch --json                   Stream new emails as JSONL (ideal for custom wrappers)
+  tmail watch --exec 'echo "New from $TMAIL_NEW_FROM: $TMAIL_NEW_SUBJECT"'
+""",
+    "tui": """\
+Examples:
+  tmail tui                            Launch opt-in zero-dep terminal inbox UI (alias: `tmail ui`)
+  tmail tui -f "[Gmail]/All Mail" -n 40
+
+Keys inside TUI:
+  j/k or arrows: move   Enter: read   r: reply   c: compose
+  a: archive            d: delete     u: toggle read/unread
+  s: save attachments   R: refresh    q: quit
+
+Note:
+  tmail tui is strictly opt-in — every CLI subcommand stays stateless & scriptable.
+""",
+    "oauth": """\
+Examples:
+  tmail oauth login --provider gmail --client-id <CLIENT_ID> --client-secret <SECRET>
+  tmail oauth login --provider outlook --client-id <CLIENT_ID>
+  tmail oauth status                   Show OAuth2 token status for default account
+  tmail oauth revoke                   Remove stored OAuth2 token
+""",
+    "completion": """\
+Examples:
+  # Bash (~/.bashrc)
+  eval "$(tmail completion bash)"
+
+  # Zsh (~/.zshrc)
+  eval "$(tmail completion zsh)"
+
+  # Fish
+  tmail completion fish > ~/.config/fish/completions/tmail.fish
+
+  # PowerShell ($PROFILE)
+  tmail completion powershell | Out-String | Invoke-Expression
 """,
     "account": """\
 Examples:

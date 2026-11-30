@@ -1,10 +1,16 @@
-"""Zero-dependency IMAP email fetcher and reader for t-mail."""
+"""Zero-dependency IMAP fetcher, reader, triage actions, index cache, and watcher for t-mail."""
 
 from __future__ import annotations
 
 import email
 import imaplib
+import json
+import os
 import re
+import shutil
+import subprocess
+import sys
+import time
 from dataclasses import asdict, dataclass, field
 from email import policy
 from email.message import Message
@@ -12,13 +18,14 @@ from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
-from tmail.config import AccountConfig, resolve_password
+from tmail.config import AccountConfig, ensure_private_file, get_config_dir, resolve_password
 from tmail.mailer import create_ssl_context
 from tmail.markdown_lite import html_to_plain
+from tmail.oauth import OAuthError, build_xoauth2_string, get_valid_access_token
 
 
 class FetchError(Exception):
-    """Raised when connecting to IMAP or fetching messages fails."""
+    """Raised when connecting to IMAP or fetching/triaging messages fails."""
 
 
 @dataclass
@@ -28,6 +35,7 @@ class EmailSummary:
     subject: str
     date: str
     seen: bool = True
+    flagged: bool = False
     size: int = 0
     to: str = ""
     cc: str = ""
@@ -45,10 +53,17 @@ class FetchedEmail:
     subject: str
     date: str
     seen: bool = True
+    flagged: bool = False
+    message_id: str = ""
+    references: str = ""
+    reply_to: str = ""
     body_text: str = ""
     body_html: str = ""
     attachments: List[str] = field(default_factory=list)
     _attachment_payloads: List[Tuple[str, bytes]] = field(default_factory=list, repr=False)
+
+    def attachment_payloads(self) -> List[Tuple[str, bytes]]:
+        return list(self._attachment_payloads)
 
     def to_dict(self) -> Dict[str, object]:
         return {
@@ -56,9 +71,13 @@ class FetchedEmail:
             "sender": self.sender,
             "to": self.to,
             "cc": self.cc,
+            "reply_to": self.reply_to,
             "subject": self.subject,
             "date": self.date,
+            "message_id": self.message_id,
+            "references": self.references,
             "seen": self.seen,
+            "flagged": self.flagged,
             "body_text": self.body_text,
             "attachments": list(self.attachments),
         }
@@ -83,6 +102,99 @@ class FetchedEmail:
         return saved
 
 
+# ---------------------------------------------------------------------------
+# Short index cache (#1..#N -> UID) from the latest `tmail fetch`
+# ---------------------------------------------------------------------------
+
+def _cache_path(config_dir: Optional[Path] = None) -> Path:
+    return (config_dir or get_config_dir()).expanduser() / "last_fetch.json"
+
+
+def save_fetch_cache(
+    account_name: str,
+    folder: str,
+    emails: Sequence[EmailSummary],
+    config_dir: Optional[Path] = None,
+) -> None:
+    path = _cache_path(config_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "account": account_name,
+        "folder": folder,
+        "items": [
+            {"index": idx, "uid": item.uid, "subject": item.subject, "sender": item.sender}
+            for idx, item in enumerate(emails, start=1)
+        ],
+    }
+    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    ensure_private_file(path)
+
+
+def load_fetch_cache(config_dir: Optional[Path] = None) -> Dict[str, object]:
+    path = _cache_path(config_dir)
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def resolve_message_ref(
+    ref: str,
+    *,
+    account_name: str = "",
+    folder: Optional[str] = None,
+    config_dir: Optional[Path] = None,
+) -> Tuple[str, str]:
+    """Resolve a short index (`1` or `#1`) or literal IMAP UID into `(uid, folder)`.
+
+    Rules:
+    - `#N` strictly looks up index N in the last fetch cache.
+    - If `ref` matches an exact UID in the last fetch cache, uses that UID.
+    - Otherwise if `ref` is `1..len(items)` for the matching account, resolves to that item's UID.
+    - Otherwise treats `ref` as a literal numeric IMAP UID.
+    """
+    raw = str(ref).strip()
+    cache = load_fetch_cache(config_dir)
+    cache_items = cache.get("items") if isinstance(cache.get("items"), list) else []
+    cache_acct = str(cache.get("account", ""))
+    cache_folder = str(cache.get("folder", "INBOX"))
+    acct_matches = not account_name or not cache_acct or cache_acct == account_name
+
+    if raw.startswith("#"):
+        num_str = raw[1:]
+        if not num_str.isdigit():
+            raise FetchError(f"Invalid message index '{ref}'. Use e.g. `#1` or a numeric UID.")
+        idx = int(num_str)
+        if not cache_items or not acct_matches or not (1 <= idx <= len(cache_items)):
+            raise FetchError(
+                f"Message index {ref} not in last fetch cache (found {len(cache_items)} cached). "
+                "Run `tmail fetch` first."
+            )
+        chosen = cache_items[idx - 1]
+        return str(chosen["uid"]), folder or cache_folder
+
+    if not raw.isdigit():
+        raise FetchError(f"Invalid message ID '{ref}'. Use a fetch index (e.g. 1 or #1) or numeric UID.")
+
+    if cache_items and acct_matches:
+        for item in cache_items:
+            if str(item.get("uid")) == raw:
+                return raw, folder or cache_folder
+        idx = int(raw)
+        if 1 <= idx <= len(cache_items):
+            chosen = cache_items[idx - 1]
+            return str(chosen["uid"]), folder or cache_folder
+
+    return raw, folder or "INBOX"
+
+
+# ---------------------------------------------------------------------------
+# IMAP connection & parsing helpers
+# ---------------------------------------------------------------------------
+
 def _safe_logout(client) -> None:
     try:
         client.logout()
@@ -91,7 +203,6 @@ def _safe_logout(client) -> None:
 
 
 def _quote_mailbox(folder: str) -> str:
-    """Quote an IMAP mailbox name safely if it contains spaces or special characters."""
     cleaned = folder.strip()
     if cleaned.startswith('"') and cleaned.endswith('"'):
         return cleaned
@@ -124,7 +235,7 @@ def _open_imap(
     password: Optional[str] = None,
     allow_prompt: bool = True,
 ):
-    """Resolve credentials first, then connect to IMAP over SSL/STARTTLS and login."""
+    """Resolve credentials first, then connect to IMAP over SSL/STARTTLS and login (password or XOAUTH2)."""
     imap_host, imap_port, imap_sec = account.effective_imap()
     if not imap_host:
         raise FetchError(
@@ -136,7 +247,18 @@ def _open_imap(
         raise FetchError(f"Unsupported IMAP security mode '{imap_sec}'. Use ssl, starttls, or none.")
 
     username = account.effective_username()
-    secret = password if password is not None else resolve_password(account, allow_prompt=allow_prompt)
+    is_oauth = account.password_mode.lower() == "oauth2" and password is None
+    if is_oauth:
+        try:
+            secret = get_valid_access_token(
+                account.secret_key(),
+                get_config_dir(),
+                allow_prompt=allow_prompt,
+            )
+        except OAuthError as exc:
+            raise FetchError(str(exc)) from exc
+    else:
+        secret = password if password is not None else resolve_password(account, allow_prompt=allow_prompt)
 
     ctx = create_ssl_context() if sec in ("ssl", "starttls") else None
     try:
@@ -150,11 +272,17 @@ def _open_imap(
         raise FetchError(f"Could not connect to IMAP {imap_host}:{imap_port} ({sec}): {exc}") from exc
 
     try:
-        client.login(username, secret)
+        if is_oauth:
+            auth_bytes = build_xoauth2_string(username, secret).encode("utf-8")
+            client.authenticate("XOAUTH2", lambda _: auth_bytes)
+        else:
+            client.login(username, secret)
     except imaplib.IMAP4.error as exc:
         _safe_logout(client)
         hint = ""
-        if "gmail" in imap_host.lower():
+        if is_oauth:
+            hint = " Run `tmail oauth login` to refresh OAuth2 authorization."
+        elif "gmail" in imap_host.lower():
             hint = " Ensure IMAP is enabled and you are using a 16-character Google App Password."
         raise FetchError(f"IMAP login failed for {username} on {imap_host}.{hint}") from exc
     except OSError as exc:
@@ -164,16 +292,17 @@ def _open_imap(
     return client
 
 
-def _parse_uid_flags_size(meta_bytes: bytes) -> Tuple[str, bool, int]:
+def _parse_uid_flags_size(meta_bytes: bytes) -> Tuple[str, bool, bool, int]:
     meta = meta_bytes.decode("utf-8", errors="replace")
     uid_match = re.search(r"UID\s+(\d+)", meta)
     uid = uid_match.group(1) if uid_match else ""
     flags_match = re.search(r"FLAGS\s+\(([^)]*)\)", meta)
     flags = flags_match.group(1) if flags_match else ""
     seen = "\\Seen" in flags
+    flagged = "\\Flagged" in flags
     size_match = re.search(r"RFC822\.SIZE\s+(\d+)", meta)
     size = int(size_match.group(1)) if size_match else 0
-    return uid, seen, size
+    return uid, seen, flagged, size
 
 
 def _build_search_criteria(
@@ -196,6 +325,23 @@ def _build_search_criteria(
     return criteria
 
 
+def _parse_folder_list(data: Sequence[object]) -> List[Tuple[str, str]]:
+    """Return list of (flags_str, folder_name) parsed from IMAP LIST responses."""
+    results: List[Tuple[str, str]] = []
+    for row in data:
+        if not isinstance(row, bytes):
+            continue
+        text = row.decode("utf-8", errors="replace")
+        match = re.search(r'^\(([^)]*)\)\s+(?:"[^"]*"|NIL)\s+(.+)$', text)
+        if match:
+            flags = match.group(1)
+            name = match.group(2).strip()
+            if len(name) >= 2 and name[0] == '"' and name[-1] == '"':
+                name = name[1:-1]
+            results.append((flags, name))
+    return results
+
+
 def list_folders(
     account: AccountConfig,
     password: Optional[str] = None,
@@ -207,23 +353,28 @@ def list_folders(
         status, data = client.list()
         if status != "OK" or not data:
             return []
-        folders: List[str] = []
-        for row in data:
-            if not isinstance(row, bytes):
-                continue
-            text = row.decode("utf-8", errors="replace")
-            # Typical IMAP LIST line: (\HasNoChildren) "/" "INBOX"
-            match = re.search(r'\)\s+(?:"[^"]*"|NIL)\s+(.+)$', text)
-            if match:
-                name = match.group(1).strip()
-                if len(name) >= 2 and name[0] == '"' and name[-1] == '"':
-                    name = name[1:-1]
-                folders.append(name)
-        return folders
+        return [name for _, name in _parse_folder_list(data)]
     except (imaplib.IMAP4.error, OSError) as exc:
         raise FetchError(f"Failed to list folders: {exc}") from exc
     finally:
         _safe_logout(client)
+
+
+def _find_special_folder(client, *, special_flags: Sequence[str], fallback_names: Sequence[str]) -> Optional[str]:
+    status, data = client.list()
+    if status != "OK" or not data:
+        return None
+    parsed = _parse_folder_list(data)
+    for flags, name in parsed:
+        lower_flags = flags.lower()
+        for sf in special_flags:
+            if sf.lower() in lower_flags:
+                return name
+    lower_fallbacks = [n.lower() for n in fallback_names]
+    for _, name in parsed:
+        if name.lower() in lower_fallbacks:
+            return name
+    return None
 
 
 def fetch_emails(
@@ -276,7 +427,7 @@ def fetch_emails(
             if not isinstance(item, tuple) or len(item) < 2:
                 continue
             meta_bytes, header_bytes = item[0], item[1]
-            uid, seen, size = _parse_uid_flags_size(meta_bytes)
+            uid, seen, flagged, size = _parse_uid_flags_size(meta_bytes)
             msg = email.message_from_bytes(header_bytes, policy=policy.default)
             summary = EmailSummary(
                 uid=uid,
@@ -286,12 +437,12 @@ def fetch_emails(
                 subject=_clean_header(msg.get("Subject", "")) or "(no subject)",
                 date=_format_date(_clean_header(msg.get("Date", ""))),
                 seen=seen,
+                flagged=flagged,
                 size=size,
             )
             if uid:
                 by_uid[uid] = summary
 
-        # Return newest first (reverse UID order)
         ordered: List[EmailSummary] = []
         for uid in reversed(selected_uids):
             if uid in by_uid:
@@ -384,9 +535,10 @@ def read_email(
 
         raw_msg: Optional[bytes] = None
         seen = True
+        flagged = False
         for item in data:
             if isinstance(item, tuple) and len(item) >= 2:
-                _, seen, _ = _parse_uid_flags_size(item[0])
+                _, seen, flagged, _ = _parse_uid_flags_size(item[0])
                 raw_msg = item[1]
                 break
 
@@ -401,9 +553,13 @@ def read_email(
             sender=_clean_header(msg.get("From", "")),
             to=_clean_header(msg.get("To", "")),
             cc=_clean_header(msg.get("Cc", "")),
+            reply_to=_clean_header(msg.get("Reply-To", "")),
             subject=_clean_header(msg.get("Subject", "")) or "(no subject)",
             date=_format_date(_clean_header(msg.get("Date", ""))),
+            message_id=_clean_header(msg.get("Message-ID", "")),
+            references=_clean_header(msg.get("References", "")),
             seen=True if mark_read else seen,
+            flagged=flagged,
             body_text=body_text,
             body_html=body_html,
             attachments=att_names,
@@ -415,3 +571,267 @@ def read_email(
         raise FetchError(f"Failed to read message {cleaned_uid}: {exc}") from exc
     finally:
         _safe_logout(client)
+
+
+# ---------------------------------------------------------------------------
+# Inbox triage actions: mark, move, archive, delete
+# ---------------------------------------------------------------------------
+
+def mark_emails(
+    account: AccountConfig,
+    uids: Sequence[str],
+    *,
+    folder: str = "INBOX",
+    read: Optional[bool] = None,
+    star: Optional[bool] = None,
+    password: Optional[str] = None,
+    allow_prompt: bool = True,
+) -> int:
+    """Update \\Seen and/or \\Flagged IMAP flags on one or more UIDs."""
+    clean_uids = [str(u).strip() for u in uids if str(u).strip().isdigit()]
+    if not clean_uids:
+        raise FetchError("Provide at least one valid message UID or fetch index.")
+    if read is None and star is None:
+        raise FetchError("Specify at least one flag action (--read, --unread, --star, or --unstar).")
+
+    uid_set = ",".join(clean_uids)
+    client = _open_imap(account, password=password, allow_prompt=allow_prompt)
+    try:
+        status, _ = client.select(_quote_mailbox(folder), readonly=False)
+        if status != "OK":
+            raise FetchError(f"Could not open folder '{folder}' for writing.")
+
+        if read is True:
+            client.uid("store", uid_set, "+FLAGS.SILENT", r"(\Seen)")
+        elif read is False:
+            client.uid("store", uid_set, "-FLAGS.SILENT", r"(\Seen)")
+
+        if star is True:
+            client.uid("store", uid_set, "+FLAGS.SILENT", r"(\Flagged)")
+        elif star is False:
+            client.uid("store", uid_set, "-FLAGS.SILENT", r"(\Flagged)")
+
+        return len(clean_uids)
+    except FetchError:
+        raise
+    except (imaplib.IMAP4.error, OSError) as exc:
+        raise FetchError(f"Failed to update message flags: {exc}") from exc
+    finally:
+        _safe_logout(client)
+
+
+def _move_uids_on_client(client, uid_set: str, dest_folder: str) -> None:
+    quoted_dest = _quote_mailbox(dest_folder)
+    # Try native RFC 6851 MOVE if available, fall back to COPY + \Deleted + EXPUNGE
+    try:
+        status, _ = client.uid("move", uid_set, quoted_dest)
+        if status == "OK":
+            return
+    except imaplib.IMAP4.error:
+        pass
+
+    status, _ = client.uid("copy", uid_set, quoted_dest)
+    if status != "OK":
+        raise FetchError(f"Could not move messages to folder '{dest_folder}'.")
+    client.uid("store", uid_set, "+FLAGS.SILENT", r"(\Deleted)")
+    client.expunge()
+
+
+def move_emails(
+    account: AccountConfig,
+    uids: Sequence[str],
+    dest_folder: str,
+    *,
+    folder: str = "INBOX",
+    password: Optional[str] = None,
+    allow_prompt: bool = True,
+) -> int:
+    """Move messages from `folder` to `dest_folder`."""
+    clean_uids = [str(u).strip() for u in uids if str(u).strip().isdigit()]
+    if not clean_uids:
+        raise FetchError("Provide at least one valid message UID or fetch index.")
+
+    uid_set = ",".join(clean_uids)
+    client = _open_imap(account, password=password, allow_prompt=allow_prompt)
+    try:
+        status, _ = client.select(_quote_mailbox(folder), readonly=False)
+        if status != "OK":
+            raise FetchError(f"Could not open folder '{folder}'.")
+        _move_uids_on_client(client, uid_set, dest_folder)
+        return len(clean_uids)
+    except FetchError:
+        raise
+    except (imaplib.IMAP4.error, OSError) as exc:
+        raise FetchError(f"Failed to move messages to '{dest_folder}': {exc}") from exc
+    finally:
+        _safe_logout(client)
+
+
+def archive_emails(
+    account: AccountConfig,
+    uids: Sequence[str],
+    *,
+    folder: str = "INBOX",
+    archive_folder: Optional[str] = None,
+    password: Optional[str] = None,
+    allow_prompt: bool = True,
+) -> Tuple[int, str]:
+    """Archive messages by moving to Archive / [Gmail]/All Mail (or removing from Gmail INBOX)."""
+    clean_uids = [str(u).strip() for u in uids if str(u).strip().isdigit()]
+    if not clean_uids:
+        raise FetchError("Provide at least one valid message UID or fetch index.")
+
+    uid_set = ",".join(clean_uids)
+    client = _open_imap(account, password=password, allow_prompt=allow_prompt)
+    try:
+        dest = archive_folder or _find_special_folder(
+            client,
+            special_flags=(r"\Archive", r"\All"),
+            fallback_names=("Archive", "Archives", "[Gmail]/All Mail"),
+        )
+        status, _ = client.select(_quote_mailbox(folder), readonly=False)
+        if status != "OK":
+            raise FetchError(f"Could not open folder '{folder}'.")
+
+        imap_host, _, _ = account.effective_imap()
+        if not dest and "gmail" in imap_host.lower():
+            # On Gmail, deleting from INBOX removes the Inbox label while keeping mail in All Mail
+            client.uid("store", uid_set, "+FLAGS.SILENT", r"(\Deleted)")
+            client.expunge()
+            return len(clean_uids), "All Mail"
+
+        if not dest:
+            raise FetchError(
+                "Could not auto-detect an Archive folder. Pass `--dest <Folder>` or run `tmail fetch --folders`."
+            )
+
+        _move_uids_on_client(client, uid_set, dest)
+        return len(clean_uids), dest
+    except FetchError:
+        raise
+    except (imaplib.IMAP4.error, OSError) as exc:
+        raise FetchError(f"Failed to archive messages: {exc}") from exc
+    finally:
+        _safe_logout(client)
+
+
+def delete_emails(
+    account: AccountConfig,
+    uids: Sequence[str],
+    *,
+    folder: str = "INBOX",
+    permanent: bool = False,
+    trash_folder: Optional[str] = None,
+    password: Optional[str] = None,
+    allow_prompt: bool = True,
+) -> Tuple[int, str]:
+    """Move messages to Trash safely (or permanently expunge if permanent=True)."""
+    clean_uids = [str(u).strip() for u in uids if str(u).strip().isdigit()]
+    if not clean_uids:
+        raise FetchError("Provide at least one valid message UID or fetch index.")
+
+    uid_set = ",".join(clean_uids)
+    client = _open_imap(account, password=password, allow_prompt=allow_prompt)
+    try:
+        dest: Optional[str] = None
+        if not permanent:
+            dest = trash_folder or _find_special_folder(
+                client,
+                special_flags=(r"\Trash",),
+                fallback_names=("[Gmail]/Trash", "Trash", "Deleted Items", "Deleted Messages", "Bin"),
+            )
+
+        status, _ = client.select(_quote_mailbox(folder), readonly=False)
+        if status != "OK":
+            raise FetchError(f"Could not open folder '{folder}'.")
+
+        if permanent or not dest or dest.lower() == folder.lower():
+            client.uid("store", uid_set, "+FLAGS.SILENT", r"(\Deleted)")
+            client.expunge()
+            return len(clean_uids), "permanently deleted"
+
+        _move_uids_on_client(client, uid_set, dest)
+        return len(clean_uids), dest
+    except FetchError:
+        raise
+    except (imaplib.IMAP4.error, OSError) as exc:
+        raise FetchError(f"Failed to delete messages: {exc}") from exc
+    finally:
+        _safe_logout(client)
+
+
+# ---------------------------------------------------------------------------
+# Watch & native desktop/Termux notifications
+# ---------------------------------------------------------------------------
+
+def send_local_notification(title: str, body: str) -> bool:
+    """Best-effort native notification on Termux, macOS, or Linux (zero dependencies)."""
+    try:
+        if shutil.which("termux-notification"):
+            subprocess.run(
+                ["termux-notification", "--title", title, "--content", body],
+                check=False,
+                timeout=5,
+            )
+            return True
+        if sys.platform == "darwin" and shutil.which("osascript"):
+            safe_t = title.replace("\\", "\\\\").replace('"', '\\"')
+            safe_b = body.replace("\\", "\\\\").replace('"', '\\"')
+            subprocess.run(
+                ["osascript", "-e", f'display notification "{safe_b}" with title "{safe_t}"'],
+                check=False,
+                timeout=5,
+            )
+            return True
+        if sys.platform.startswith("linux") and shutil.which("notify-send"):
+            subprocess.run(["notify-send", title, body], check=False, timeout=5)
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def watch_inbox(
+    account: AccountConfig,
+    *,
+    folder: str = "INBOX",
+    interval: int = 30,
+    once: bool = False,
+    notify: bool = False,
+    exec_cmd: str = "",
+    as_json: bool = False,
+    on_message=None,
+) -> int:
+    """Watch an IMAP folder for newly arriving emails, optionally notifying or running a hook."""
+    initial = fetch_emails(account, count=20, folder=folder)
+    seen_uids = {e.uid for e in initial}
+
+    if once:
+        if on_message:
+            for item in initial:
+                on_message(item)
+        return 0
+
+    while True:
+        time.sleep(max(5, interval))
+        latest = fetch_emails(account, count=20, folder=folder)
+        new_items = [e for e in reversed(latest) if e.uid not in seen_uids]
+        for item in new_items:
+            seen_uids.add(item.uid)
+            if on_message:
+                on_message(item)
+            elif as_json:
+                print(json.dumps(item.to_dict()), flush=True)
+            else:
+                print(f"[new] UID {item.uid} | {item.sender} | {item.subject}", flush=True)
+
+            if notify:
+                send_local_notification(f"New mail: {item.sender}", item.subject)
+
+            if exec_cmd:
+                env = dict(os.environ)
+                env["TMAIL_NEW_UID"] = item.uid
+                env["TMAIL_NEW_FROM"] = item.sender
+                env["TMAIL_NEW_SUBJECT"] = item.subject
+                env["TMAIL_NEW_DATE"] = item.date
+                subprocess.run(exec_cmd, shell=True, env=env, check=False)

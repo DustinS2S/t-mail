@@ -429,6 +429,7 @@ class ConfigStore:
             raw["default_account"] = remaining[0] if remaining else ""
         self.save_raw(raw)
         purge_all_stored_secrets(acct.secret_key(), self.config_dir)
+        purge_all_stored_secrets(f"oauth2:{acct.secret_key()}", self.config_dir)
         remove_env_var(acct.effective_env_var(), self.config_dir)
         return True
 

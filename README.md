@@ -218,18 +218,40 @@ tmail fetch 15 --folder "[Gmail]/Sent Mail"
 tmail fetch 10 --json
 ```
 
-### Reading Messages & Saving Attachments
+### Reading, Replying, Forwarding & Inbox Triage
+Every `tmail fetch` caches short index shortcuts (`1`..`N`), so you never have to type long IMAP UIDs (full UIDs still work anytime):
+
 ```bash
-# Read message by UID (does not mark as read by default)
-tmail read 1042
+# Read message #1 (does not mark as read by default)
+tmail read 1
+tmail read 1 --mark-read --save-attachments ./downloads
 
-# Read and mark as seen on the server
-tmail read 1042 --mark-read
+# Reply with proper In-Reply-To / References threading
+tmail reply 1 -m "Thanks, received!"
+tmail reply 1 --all --edit
 
-# Download all attachments to a folder
-tmail read 1042 --save-attachments ./downloads
+# Forward (automatically carries over original attachments!)
+tmail forward 1 -t bob@example.com -m "FYI — see attached."
+
+# Inbox triage right from your shell
+tmail mark 1 2 3 --read
+tmail mark 1 --unread --star
+tmail archive 1 2
+tmail move 1 -d Work
+tmail delete 1                     # Moves safely to Trash (--permanent to expunge)
 ```
 HTML-only emails are automatically converted into clean, readable plain text in your terminal.
+
+### Real-Time Watcher & Opt-In TUI
+```bash
+# Watch inbox for new mail (native Termux / macOS / Linux notifications or shell hook)
+tmail watch --interval 20 --notify
+tmail watch --json                                  # JSONL stream for custom wrappers
+tmail watch --exec 'echo "Mail from $TMAIL_NEW_FROM: $TMAIL_NEW_SUBJECT"'
+
+# Strictly OPT-IN mini TUI (never forced; all CLI commands remain stateless & scriptable)
+tmail tui
+```
 
 ---
 
@@ -240,7 +262,7 @@ HTML-only emails are automatically converted into clean, readable plain text in 
 tmail send -t alice@example.com -s "Hello" -m "Sent straight from my terminal."
 ```
 
-### Multiple Recipients, CC, Private BCC & Attachments
+### Multiple Recipients, CC, Private BCC & Smart Attachments
 ```bash
 tmail send \
   -t alice@example.com \
@@ -250,9 +272,16 @@ tmail send \
   -s "Monthly Pack" \
   -m "Please find this month's report and raw data attached." \
   -a ./report.pdf \
-  -a ./metrics.csv
+  -a "./charts/*.png"
+
+# Auto-zip a directory or bundle multiple files into a single archive
+tmail send -t alice -s "Logs" -m "Zipped logs attached." -a ./logs/
+tmail send -t alice -s "Bundle" -m "All PDFs zipped." -a "./docs/*.pdf" --zip docs-pack.zip
+
+# Embed inline CID images in HTML / Markdown emails
+tmail send -t alice -s "Preview" -f ./newsletter.html --html --inline ./logo.png
 ```
-- Attachments get automatic MIME detection and a safety cap (`--max-size-mb`, default `25 MB`).
+- Attachments support **cross-platform globs** (even on Windows), **automatic directory zipping**, MIME detection, and a safety cap (`--max-size-mb`, default `25 MB`).
 - `Bcc` addresses are sent strictly in the SMTP envelope and omitted from message headers.
 
 ### Markdown & HTML Emails
@@ -400,6 +429,19 @@ tmail account secure
 - Passwords are resolved **before** opening SMTP/IMAP sockets so interactive prompts never cause server idle timeouts.
 - Removing an account (`tmail account remove <name>`) automatically purges its secrets from Keychain / DPAPI / Vault.
 
+### Shell Autocompletion & OAuth2 (`XOAUTH2`)
+```bash
+# Enable tab completion (completes commands, flags, contact aliases, templates & accounts)
+eval "$(tmail completion zsh)"          # Zsh (~/.zshrc)
+eval "$(tmail completion bash)"         # Bash (~/.bashrc)
+tmail completion fish > ~/.config/fish/completions/tmail.fish
+tmail completion powershell | Out-String | Invoke-Expression
+
+# Enterprise / OAuth2 PKCE login (Gmail & Microsoft 365 — zero dependencies)
+tmail oauth login --provider outlook --client-id <CLIENT_ID>
+tmail oauth status
+```
+
 ---
 
 ## 📖 CLI Reference
@@ -408,18 +450,28 @@ Run `tmail --help`, `tmail <command> --help`, or `tmail help [topic]` for full f
 
 | Command | Alias | Description |
 | :--- | :---: | :--- |
-| `tmail init` | — | Interactive setup wizard (SMTP + IMAP presets + private `.env`) |
-| `tmail send` | — | Send an email via flags, files, stdin pipe, templates & attachments |
+| `tmail init` | — | Interactive setup wizard (SMTP + IMAP presets + Keychain/DPAPI/Vault) |
+| `tmail send` | — | Send an email via flags, files, stdin, templates, globs, `--zip`, `--inline` |
 | `tmail compose` | — | Interactive prompt or `$EDITOR` compose workflow |
 | `tmail fetch [N]` | `inbox` | Fetch latest `N` emails via IMAP (`--unread`, `--from`, `--search`, `--folders`, `--json`) |
-| `tmail read <UID>` | — | Read a message by UID (`--mark-read`, `--save-attachments [DIR]`, `--json`) |
-| `tmail account` | — | `list`, `use`, `show`, `test`, `remove` configured accounts |
+| `tmail read <id>` | — | Read a message by `#` index or UID (`--mark-read`, `--save-attachments [DIR]`, `--json`) |
+| `tmail reply <id>` | — | Reply with `In-Reply-To` / `References` threading (`--all`, `--edit`, `-a`) |
+| `tmail forward <id>` | — | Forward a message (preserves original attachments by default) |
+| `tmail mark <ids...>` | — | Mark messages `--read`, `--unread`, `--star`, or `--unstar` |
+| `tmail move <ids...>` | — | Move messages to another folder (`-d <Folder>`) |
+| `tmail archive <ids...>` | — | Archive messages (auto-detects `Archive` / `[Gmail]/All Mail`) |
+| `tmail delete <ids...>` | — | Move messages safely to Trash (`--permanent` to expunge) |
+| `tmail watch` | — | Watch inbox for new mail (`--notify`, `--exec`, `--json`) |
+| `tmail tui` | `ui` | **Opt-in** zero-dependency terminal inbox browser (never forced) |
+| `tmail oauth` | — | `login`, `status`, `revoke` for Gmail / Microsoft 365 `XOAUTH2` |
+| `tmail account` | — | `list`, `use`, `show`, `test`, `set-password`, `secure`, `remove` |
 | `tmail contact` | — | `add`, `list`, `search`, `remove` contact aliases & groups |
 | `tmail template` | — | `add`, `list`, `show`, `remove` reusable `{{variable}}` templates |
 | `tmail signature` | — | `set`, `show`, `clear` default or per-account signatures |
 | `tmail draft` | — | `list`, `show`, `send`, `remove` locally saved drafts |
 | `tmail history` | `log` | View or export local sent-email log (`-n`, `--json`, `--clear`) |
-| `tmail doctor` | — | Inspect Python, Termux CA certs, config/`.env` permissions & SMTP |
+| `tmail doctor` | — | Diagnostics, Termux CA certs, secret backend & plaintext security audit |
+| `tmail completion` | — | Generate `bash`, `zsh`, `fish`, or `powershell` autocompletion script |
 | `tmail help [topic]` | — | Built-in manual & topic guides (`examples`, `auth`, `termux`, or any command) |
 
 ### Environment Variables
