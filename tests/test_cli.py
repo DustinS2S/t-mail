@@ -138,6 +138,61 @@ class TestCLI(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("*testacct", out)
 
+    @mock.patch("tmail.cli.send_email")
+    def test_send_output_uses_email_and_never_leaks_secret(self, mock_send) -> None:
+        code, out = self._run(["send", "-t", "bob@example.com", "-s", "Hi", "-m", "Body"])
+        self.assertEqual(code, 0)
+        self.assertIn("from sender@example.com.", out)
+        self.assertNotIn("secret", out)
+        self.assertNotIn("testacct", out)
+        mock_send.assert_called_once()
+
+    @mock.patch("tmail.cli.fetch_emails")
+    def test_fetch_cli_positional_count_and_json(self, mock_fetch) -> None:
+        from tmail.fetcher import EmailSummary
+
+        mock_fetch.return_value = [
+            EmailSummary(
+                uid="901",
+                sender="Alice <alice@example.com>",
+                subject="Hello from inbox",
+                date="2026-11-30 12:00",
+                seen=False,
+                size=1024,
+            )
+        ]
+        code, out = self._run(["fetch", "20"])
+        self.assertEqual(code, 0)
+        mock_fetch.assert_called_once()
+        _, kwargs = mock_fetch.call_args
+        self.assertEqual(kwargs["count"], 20)
+        self.assertIn("901", out)
+        self.assertIn("Hello from inbox", out)
+
+        code, json_out = self._run(["fetch", "5", "--json"])
+        self.assertEqual(code, 0)
+        parsed = json.loads(json_out)
+        self.assertEqual(parsed[0]["uid"], "901")
+
+    @mock.patch("tmail.cli.read_email")
+    def test_read_cli(self, mock_read) -> None:
+        from tmail.fetcher import FetchedEmail
+
+        mock_read.return_value = FetchedEmail(
+            uid="901",
+            sender="Alice <alice@example.com>",
+            to="sender@example.com",
+            cc="",
+            subject="Hello from inbox",
+            date="2026-11-30 12:00",
+            body_text="Full message body here.",
+            attachments=["spec.pdf"],
+        )
+        code, out = self._run(["read", "901"])
+        self.assertEqual(code, 0)
+        self.assertIn("Full message body here.", out)
+        self.assertIn("spec.pdf", out)
+
 
 if __name__ == "__main__":
     unittest.main()

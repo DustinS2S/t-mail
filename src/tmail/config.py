@@ -1,21 +1,26 @@
-"""Configuration, provider presets, and credential resolution for t-mail."""
+"""Configuration, provider presets, .env persistence, and credential resolution for t-mail."""
 
 from __future__ import annotations
 
 import getpass
 import json
 import os
+import re
 import shlex
 import stat
 import subprocess
 import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 
 class ConfigError(Exception):
     """Raised when configuration is missing or invalid."""
+
+
+ACCOUNT_NAME_RE = re.compile(r"^[a-zA-Z0-9._-]{1,32}$")
+GMAIL_APP_PASS_SPACED_RE = re.compile(r"^[a-zA-Z]{4}(?: [a-zA-Z]{4}){3}$")
 
 
 @dataclass(frozen=True)
@@ -25,6 +30,9 @@ class ProviderPreset:
     smtp_host: str
     smtp_port: int
     security: str  # "ssl" | "starttls" | "none"
+    imap_host: str = ""
+    imap_port: int = 993
+    imap_security: str = "ssl"  # "ssl" | "starttls" | "none"
     note: str = ""
 
 
@@ -35,7 +43,10 @@ PROVIDER_PRESETS: Dict[str, ProviderPreset] = {
         smtp_host="smtp.gmail.com",
         smtp_port=465,
         security="ssl",
-        note="Use a Google App Password (https://myaccount.google.com/apppasswords).",
+        imap_host="imap.gmail.com",
+        imap_port=993,
+        imap_security="ssl",
+        note="Use a 16-character Google App Password (https://myaccount.google.com/apppasswords).",
     ),
     "outlook": ProviderPreset(
         key="outlook",
@@ -43,7 +54,10 @@ PROVIDER_PRESETS: Dict[str, ProviderPreset] = {
         smtp_host="smtp.office365.com",
         smtp_port=587,
         security="starttls",
-        note="Requires SMTP AUTH enabled and an app password if MFA is active.",
+        imap_host="outlook.office365.com",
+        imap_port=993,
+        imap_security="ssl",
+        note="Requires SMTP AUTH / IMAP enabled and an app password if MFA is active.",
     ),
     "fastmail": ProviderPreset(
         key="fastmail",
@@ -51,6 +65,9 @@ PROVIDER_PRESETS: Dict[str, ProviderPreset] = {
         smtp_host="smtp.fastmail.com",
         smtp_port=465,
         security="ssl",
+        imap_host="imap.fastmail.com",
+        imap_port=993,
+        imap_security="ssl",
         note="Create an app-specific password under Settings -> Privacy & Security.",
     ),
     "icloud": ProviderPreset(
@@ -59,6 +76,9 @@ PROVIDER_PRESETS: Dict[str, ProviderPreset] = {
         smtp_host="smtp.mail.me.com",
         smtp_port=587,
         security="starttls",
+        imap_host="imap.mail.me.com",
+        imap_port=993,
+        imap_security="ssl",
         note="Use an app-specific password generated at appleid.apple.com.",
     ),
     "yahoo": ProviderPreset(
@@ -67,6 +87,9 @@ PROVIDER_PRESETS: Dict[str, ProviderPreset] = {
         smtp_host="smtp.mail.yahoo.com",
         smtp_port=465,
         security="ssl",
+        imap_host="imap.mail.yahoo.com",
+        imap_port=993,
+        imap_security="ssl",
         note="Requires a Yahoo app password from Account Security.",
     ),
     "proton": ProviderPreset(
@@ -75,17 +98,52 @@ PROVIDER_PRESETS: Dict[str, ProviderPreset] = {
         smtp_host="127.0.0.1",
         smtp_port=1025,
         security="starttls",
+        imap_host="127.0.0.1",
+        imap_port=1143,
+        imap_security="starttls",
         note="Requires Proton Mail Bridge running locally.",
     ),
     "custom": ProviderPreset(
         key="custom",
-        label="Custom SMTP Server",
+        label="Custom SMTP / IMAP Server",
         smtp_host="",
         smtp_port=587,
         security="starttls",
-        note="Enter your SMTP host, port, and TLS mode.",
+        imap_host="",
+        imap_port=993,
+        imap_security="ssl",
+        note="Enter your SMTP (and optional IMAP) host, port, and TLS mode.",
     ),
 }
+
+_SMTP_TO_IMAP: Dict[str, Tuple[str, int, str]] = {
+    "smtp.gmail.com": ("imap.gmail.com", 993, "ssl"),
+    "smtp.office365.com": ("outlook.office365.com", 993, "ssl"),
+    "smtp-mail.outlook.com": ("outlook.office365.com", 993, "ssl"),
+    "smtp.fastmail.com": ("imap.fastmail.com", 993, "ssl"),
+    "smtp.mail.me.com": ("imap.mail.me.com", 993, "ssl"),
+    "smtp.mail.yahoo.com": ("imap.mail.yahoo.com", 993, "ssl"),
+    "127.0.0.1": ("127.0.0.1", 1143, "starttls"),
+}
+
+
+def validate_account_name(name: str) -> str:
+    """Validate that an account profile name is a clean slug (prevents pasting passwords)."""
+    cleaned = name.strip()
+    if not ACCOUNT_NAME_RE.match(cleaned):
+        raise ConfigError(
+            "Invalid account profile name. Use 1-32 letters, numbers, '.', '-', or '_' with no spaces "
+            "(e.g. 'gmail', 'work', 'personal')."
+        )
+    return cleaned
+
+
+def normalize_secret(secret: str, host: str = "") -> str:
+    """Normalize app passwords (e.g. strip spaces from Gmail's 4x4 grouped App Password)."""
+    val = secret.strip()
+    if "gmail" in host.lower() and GMAIL_APP_PASS_SPACED_RE.match(val):
+        return val.replace(" ", "")
+    return val
 
 
 @dataclass
@@ -95,6 +153,9 @@ class AccountConfig:
     smtp_host: str
     smtp_port: int = 587
     security: str = "starttls"  # "ssl", "starttls", "none"
+    imap_host: str = ""
+    imap_port: int = 993
+    imap_security: str = "ssl"  # "ssl", "starttls", "none"
     username: str = ""
     display_name: str = ""
     password_mode: str = "env"  # "env", "cmd", "store", "prompt"
@@ -112,6 +173,17 @@ class AccountConfig:
             return self.password_env
         safe = "".join(c if c.isalnum() else "_" for c in self.name.upper())
         return f"TMAIL_PASSWORD_{safe}"
+
+    def effective_imap(self) -> Tuple[str, int, str]:
+        """Return (imap_host, imap_port, imap_security), auto-inferring for known providers."""
+        if self.imap_host:
+            return self.imap_host, self.imap_port, self.imap_security
+        inferred = _SMTP_TO_IMAP.get(self.smtp_host.lower())
+        if inferred:
+            return inferred
+        if self.smtp_host.lower().startswith("smtp."):
+            return "imap." + self.smtp_host[5:], 993, "ssl"
+        return "", self.imap_port, self.imap_security
 
     def formatted_from(self) -> str:
         if self.display_name:
@@ -178,6 +250,60 @@ def check_file_permissions(path: Path) -> Optional[str]:
     if mode & (stat.S_IRWXG | stat.S_IRWXO):
         return f"{path} has loose permissions ({oct(mode)}); run `chmod 600 {path}`."
     return None
+
+
+def get_env_file(config_dir: Optional[Path] = None) -> Path:
+    """Return path to t-mail's private .env file."""
+    return (config_dir or get_config_dir()).expanduser() / ".env"
+
+
+def load_env_file(config_dir: Optional[Path] = None) -> Dict[str, str]:
+    """Parse KEY=VALUE pairs from t-mail's private .env file."""
+    env_path = get_env_file(config_dir)
+    if not env_path.is_file():
+        return {}
+    values: Dict[str, str] = {}
+    try:
+        for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            if line.startswith("export "):
+                line = line[len("export "):].strip()
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip()
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+                val = val[1:-1]
+            if key:
+                values[key] = val
+    except OSError:
+        return {}
+    return values
+
+
+def save_env_var(key: str, value: str, config_dir: Optional[Path] = None) -> Path:
+    """Persist KEY=VALUE into t-mail's private .env file (0600 on POSIX/Termux)."""
+    target_dir = (config_dir or get_config_dir()).expanduser()
+    target_dir.mkdir(parents=True, exist_ok=True)
+    if os.name == "posix":
+        try:
+            os.chmod(target_dir, 0o700)
+        except OSError:
+            pass
+
+    env_path = target_dir / ".env"
+    existing = load_env_file(target_dir)
+    existing[key.strip()] = value
+
+    # Escape single quotes safely or quote with double quotes
+    lines = ["# t-mail local environment secrets (keep private)"]
+    for k in sorted(existing.keys()):
+        escaped = existing[k].replace("\\", "\\\\").replace('"', '\\"')
+        lines.append(f'{k}="{escaped}"')
+    env_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    ensure_private_file(env_path)
+    return env_path
 
 
 class ConfigStore:
@@ -301,20 +427,31 @@ def split_command(command: str) -> List[str]:
     return shlex.split(command, posix=True)
 
 
-def resolve_password(account: AccountConfig, allow_prompt: bool = True) -> str:
-    """Resolve SMTP password according to account settings with safe fallbacks.
+def resolve_password(
+    account: AccountConfig,
+    allow_prompt: bool = True,
+    config_dir: Optional[Path] = None,
+) -> str:
+    """Resolve account password with safe precedence and .env fallback.
 
     Precedence:
-    1. Account-specific env var (e.g. TMAIL_PASSWORD_WORK) or TMAIL_PASSWORD
-    2. Configured password_cmd (when mode == "cmd" or password_cmd is set)
-    3. Stored password (when mode == "store")
-    4. Interactive getpass prompt (when allow_prompt is True and stdin is a TTY)
+    1. Process environment variable (TMAIL_PASSWORD_<ACCOUNT> or TMAIL_PASSWORD)
+    2. t-mail private .env file (<config_dir>/.env)
+    3. Configured password_cmd (when mode == "cmd" or password_cmd is set)
+    4. Stored password (when mode == "store")
+    5. Interactive getpass prompt (when allow_prompt is True and stdin is a TTY)
     """
     env_var = account.effective_env_var()
     for var in (env_var, "TMAIL_PASSWORD"):
         val = os.environ.get(var)
         if val:
-            return val
+            return normalize_secret(val, account.smtp_host)
+
+    dot_env = load_env_file(config_dir)
+    for var in (env_var, "TMAIL_PASSWORD"):
+        val = dot_env.get(var)
+        if val:
+            return normalize_secret(val, account.smtp_host)
 
     if account.password_mode == "cmd" or (account.password_cmd and account.password_mode != "prompt"):
         if not account.password_cmd:
@@ -333,15 +470,16 @@ def resolve_password(account: AccountConfig, allow_prompt: bool = True) -> str:
         secret = proc.stdout.strip()
         if not secret:
             raise ConfigError(f"password_cmd returned empty output for account '{account.name}'.")
-        return secret
+        return normalize_secret(secret, account.smtp_host)
 
     if account.password_mode == "store" and account.password:
-        return account.password
+        return normalize_secret(account.password, account.smtp_host)
 
     if allow_prompt and sys.stdin.isatty():
-        return getpass.getpass(f"SMTP password for {account.email}: ")
+        entered = getpass.getpass(f"Password / App Password for {account.email}: ")
+        return normalize_secret(entered, account.smtp_host)
 
     raise ConfigError(
-        f"No password available for account '{account.name}'. "
-        f"Set {env_var} or TMAIL_PASSWORD, configure password_cmd, or run interactively."
+        f"No password available for {account.email}. "
+        f"Run `tmail init` to save it to {get_env_file(config_dir)}, set {env_var}, or configure password_cmd."
     )

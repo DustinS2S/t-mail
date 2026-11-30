@@ -16,12 +16,17 @@ from tmail.config import (
     ConfigError,
     ConfigStore,
     check_file_permissions,
+    get_env_file,
     get_termux_ca_bundle,
     is_termux,
+    normalize_secret,
+    save_env_var,
+    validate_account_name,
 )
 from tmail.contacts import ContactStore
 from tmail.drafts import DraftStore
 from tmail.editor import compose_in_editor, compose_interactive, open_text_in_editor
+from tmail.fetcher import FetchError, fetch_emails, list_folders, read_email
 from tmail.history import HistoryStore
 from tmail.mailer import (
     MailError,
@@ -31,7 +36,7 @@ from tmail.mailer import (
     test_smtp_connection,
 )
 from tmail.templates import TemplateStore, parse_var_pairs
-from tmail.ui import bold, cyan, dim, err, format_table, info, ok, warn
+from tmail.ui import bold, cyan, dim, err, format_size, format_table, info, ok, warn
 
 
 def _read_piped_stdin() -> Optional[str]:
@@ -53,6 +58,12 @@ def _prompt(label: str, default: str = "", required: bool = False) -> str:
         if not required:
             return ""
         print(f"{label} is required.")
+
+
+def _truncate(text: str, width: int) -> str:
+    if len(text) <= width:
+        return text
+    return text[: max(1, width - 1)] + "…"
 
 
 # ---------------------------------------------------------------------------
@@ -82,19 +93,39 @@ def cmd_init(args: argparse.Namespace) -> int:
     if preset.note:
         info(preset.note)
 
-    account_name = args.account or _prompt("Account profile name", default=preset.key if preset.key != "custom" else "default", required=True)
+    if args.account:
+        account_name = validate_account_name(args.account)
+    else:
+        default_profile = preset.key if preset.key != "custom" else "default"
+        while True:
+            raw_name = _prompt("Account profile nickname (e.g. gmail, work)", default=default_profile, required=True)
+            try:
+                account_name = validate_account_name(raw_name)
+                break
+            except ConfigError as exc:
+                warn(str(exc))
+
     email_addr = _prompt("Your email address", required=True)
     display_name = _prompt("Display name (optional)", default="")
     smtp_host = _prompt("SMTP host", default=preset.smtp_host, required=True)
     smtp_port = int(_prompt("SMTP port", default=str(preset.smtp_port), required=True))
-    security = _prompt("Security (ssl / starttls / none)", default=preset.security).lower()
-    username = _prompt("SMTP username", default=email_addr, required=True)
+    security = _prompt("SMTP security (ssl / starttls / none)", default=preset.security).lower()
 
-    print("\nHow should t-mail get your SMTP password?")
-    print("  1) env    - Read from environment variable (recommended)")
+    imap_host = _prompt("IMAP host (for `tmail fetch`, optional)", default=preset.imap_host)
+    imap_port = int(_prompt("IMAP port", default=str(preset.imap_port))) if imap_host else preset.imap_port
+    imap_security = (
+        _prompt("IMAP security (ssl / starttls / none)", default=preset.imap_security).lower()
+        if imap_host
+        else preset.imap_security
+    )
+
+    username = _prompt("Username", default=email_addr, required=True)
+
+    print("\nHow should t-mail get your password / app password?")
+    print("  1) env    - Save in private .env / read from environment variable (recommended)")
     print("  2) cmd    - Run a command (e.g. `pass show email/gmail`)")
     print("  3) store  - Save in config.json (chmod 600 on Linux/Termux)")
-    print("  4) prompt - Ask interactively every time you send")
+    print("  4) prompt - Ask interactively every time you send/fetch")
     mode_map = {"1": "env", "2": "cmd", "3": "store", "4": "prompt"}
     while True:
         raw_mode = _prompt("Choose password mode (1-4 or env/cmd/store/prompt)", default="env").lower()
@@ -106,18 +137,30 @@ def cmd_init(args: argparse.Namespace) -> int:
     password_env = ""
     password_cmd = ""
     password = ""
+    just_entered_secret: Optional[str] = None
     temp_acct = AccountConfig(name=account_name, email=email_addr, smtp_host=smtp_host)
 
     if password_mode == "env":
         password_env = _prompt("Environment variable name", default=temp_acct.effective_env_var())
-        if sys.platform == "win32":
-            info(f"Set it in PowerShell: $env:{password_env}='your-app-password'")
+        entered_secret = getpass.getpass(
+            f"Enter app password / password for {email_addr} (saved to private .env, leave blank to skip): "
+        )
+        cleaned_secret = normalize_secret(entered_secret, smtp_host)
+        if cleaned_secret:
+            just_entered_secret = cleaned_secret
+            env_path = save_env_var(password_env, cleaned_secret, config_dir=store.config_dir)
+            ok(f"Saved {password_env} to {env_path} (loaded automatically by tmail).")
         else:
-            info(f"Export it in your shell profile: export {password_env}='your-app-password'")
+            if sys.platform == "win32":
+                info(f"Set it later in PowerShell: $env:{password_env}='your-app-password'")
+            else:
+                info(f"Export it later in your shell profile: export {password_env}='your-app-password'")
     elif password_mode == "cmd":
         password_cmd = _prompt("Command that prints password to stdout", required=True)
     elif password_mode == "store":
-        password = getpass.getpass("SMTP password / app password: ")
+        entered_secret = getpass.getpass(f"App password / password for {email_addr}: ")
+        password = normalize_secret(entered_secret, smtp_host)
+        just_entered_secret = password or None
         warn("Password saved in config.json. Keep this file private (0600 on Unix/Termux).")
 
     account = AccountConfig(
@@ -126,6 +169,9 @@ def cmd_init(args: argparse.Namespace) -> int:
         smtp_host=smtp_host,
         smtp_port=smtp_port,
         security=security,
+        imap_host=imap_host,
+        imap_port=imap_port,
+        imap_security=imap_security,
         username=username,
         display_name=display_name,
         password_mode=password_mode,
@@ -143,10 +189,10 @@ def cmd_init(args: argparse.Namespace) -> int:
     ok(f"Saved account '{account.name}' ({account.email}) to {store.config_file}")
 
     if not args.no_test:
-        run_test = _prompt("Test SMTP connection now? (y/N)", default="n").lower()
+        run_test = _prompt("Test SMTP connection now? (y/N)", default="y").lower()
         if run_test in ("y", "yes"):
             try:
-                res = test_smtp_connection(account)
+                res = test_smtp_connection(account, password=just_entered_secret)
                 ok(f"Connection succeeded: {res}")
             except (MailError, ConfigError) as exc:
                 err(str(exc))
@@ -285,7 +331,7 @@ def _execute_send(
         status="sent",
     )
     att_note = f" with {len(att_infos)} attachment(s)" if att_infos else ""
-    ok(f"Sent to {', '.join(to)}{att_note} via {account.name}.")
+    ok(f"Sent to {', '.join(to)}{att_note} from {account.email}.")
     return 0
 
 
@@ -406,6 +452,105 @@ def cmd_compose(args: argparse.Namespace) -> int:
 
 
 # ---------------------------------------------------------------------------
+# fetch & read (IMAP)
+# ---------------------------------------------------------------------------
+
+def cmd_fetch(args: argparse.Namespace) -> int:
+    store = ConfigStore()
+    account = store.get_account(args.account)
+
+    if args.folders:
+        folders = list_folders(account)
+        if args.json:
+            print(json.dumps(folders, indent=2))
+            return 0
+        if not folders:
+            info("No folders returned by IMAP server.")
+            return 0
+        for name in folders:
+            print(name)
+        return 0
+
+    emails = fetch_emails(
+        account,
+        count=args.count,
+        folder=args.folder,
+        unread=args.unread,
+        from_filter=args.from_filter or "",
+        search_query=args.search or "",
+    )
+
+    if args.json:
+        print(json.dumps([e.to_dict() for e in emails], indent=2))
+        return 0
+
+    if not emails:
+        info(f"No messages found in {args.folder} for {account.email}.")
+        return 0
+
+    rows = []
+    for e in emails:
+        flag = "U" if not e.seen else " "
+        rows.append(
+            [
+                e.uid,
+                flag,
+                e.date or "-",
+                _truncate(e.sender, 30),
+                _truncate(e.subject, 48),
+                format_size(e.size) if e.size else "-",
+            ]
+        )
+
+    print(bold(f"{account.email} — {args.folder} (showing {len(emails)})"))
+    print(format_table(["UID", "S", "DATE", "FROM", "SUBJECT", "SIZE"], rows))
+    print(dim("Read a message: tmail read <UID>"))
+    return 0
+
+
+def cmd_read(args: argparse.Namespace) -> int:
+    store = ConfigStore()
+    account = store.get_account(args.account)
+
+    msg = read_email(
+        account,
+        args.uid,
+        folder=args.folder,
+        mark_read=args.mark_read,
+    )
+
+    if args.json:
+        print(json.dumps(msg.to_dict(), indent=2))
+    else:
+        print(bold("─── Email ───────────────────────────────────────"))
+        print(f"{cyan('UID:')}      {msg.uid}")
+        print(f"{cyan('From:')}     {msg.sender}")
+        if msg.to:
+            print(f"{cyan('To:')}       {msg.to}")
+        if msg.cc:
+            print(f"{cyan('Cc:')}       {msg.cc}")
+        print(f"{cyan('Date:')}     {msg.date}")
+        print(f"{cyan('Subject:')}  {msg.subject}")
+        if msg.attachments:
+            print(f"{cyan('Attach:')}   {', '.join(msg.attachments)}")
+        print(dim("─────────────────────────────────────────────────"))
+        print(msg.body_text if msg.body_text else dim("(empty body)"))
+        print(bold("─────────────────────────────────────────────────"))
+
+    if args.save_attachments is not None:
+        if not msg.attachments:
+            info("This message has no attachments.")
+        else:
+            out_dir = Path(args.save_attachments)
+            saved = msg.save_attachments(out_dir)
+            ok(f"Saved {len(saved)} attachment(s) to {out_dir.expanduser().resolve()}:")
+            for p in saved:
+                print(f"  - {p.name}")
+
+    return 0
+
+
+# ---------------------------------------------------------------------------
 # account subcommands
 # ---------------------------------------------------------------------------
 
@@ -422,8 +567,10 @@ def cmd_account(args: argparse.Namespace) -> int:
         rows = []
         for a in accounts:
             marker = "*" if a.name == default else ""
-            rows.append([f"{marker}{a.name}", a.email, f"{a.smtp_host}:{a.smtp_port}", a.security, a.password_mode])
-        print(format_table(["ACCOUNT", "EMAIL", "SMTP", "TLS", "AUTH"], rows))
+            imap_host, imap_port, _ = a.effective_imap()
+            imap_str = f"{imap_host}:{imap_port}" if imap_host else "-"
+            rows.append([f"{marker}{a.name}", a.email, f"{a.smtp_host}:{a.smtp_port}", imap_str, a.password_mode])
+        print(format_table(["ACCOUNT", "EMAIL", "SMTP", "IMAP", "AUTH"], rows))
         return 0
 
     if action == "use":
@@ -448,9 +595,9 @@ def cmd_account(args: argparse.Namespace) -> int:
 
     if action == "test":
         acct = store.get_account(args.name)
-        info(f"Testing {acct.name} ({acct.smtp_host}:{acct.smtp_port}, {acct.security})...")
+        info(f"Testing {acct.email} ({acct.smtp_host}:{acct.smtp_port}, {acct.security})...")
         result = test_smtp_connection(acct)
-        ok(f"Account '{acct.name}' OK: {result}")
+        ok(f"Account '{acct.name}' ({acct.email}) OK: {result}")
         return 0
 
     return 1
@@ -709,19 +856,20 @@ def cmd_history(args: argparse.Namespace) -> int:
         [
             e.timestamp,
             e.status,
-            e.account,
+            e.from_addr or e.account,
             ", ".join(e.to),
             e.subject or "(no subject)",
             str(len(e.attachments)),
         ]
         for e in entries
     ]
-    print(format_table(["TIME (UTC)", "STATUS", "ACCOUNT", "TO", "SUBJECT", "FILES"], rows))
+    print(format_table(["TIME (UTC)", "STATUS", "FROM", "TO", "SUBJECT", "FILES"], rows))
     return 0
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
     store = ConfigStore()
+    env_file = get_env_file(store.config_dir)
     print(bold(f"t-mail v{__version__} diagnostics"))
     print(f"Python:      {sys.version.split()[0]} ({sys.executable})")
     print(f"Platform:    {sys.platform} (Termux: {'yes' if is_termux() else 'no'})")
@@ -730,10 +878,12 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         print(f"Termux CA:   {ca_bundle or 'not found (install ca-certificates)'}")
     print(f"Config dir:  {store.config_dir}")
     print(f"Config file: {store.config_file} ({'exists' if store.config_file.exists() else 'not created yet'})")
+    print(f"Env file:    {env_file} ({'exists' if env_file.exists() else 'not created yet'})")
 
-    perm_warn = check_file_permissions(store.config_file)
-    if perm_warn:
-        warn(perm_warn)
+    for path in (store.config_file, env_file):
+        perm_warn = check_file_permissions(path)
+        if perm_warn:
+            warn(perm_warn)
 
     accounts = store.list_accounts()
     print(f"Accounts:    {len(accounts)} configured (default: {store.get_default_account_name() or 'none'})")
@@ -746,9 +896,9 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         for acct in accounts:
             try:
                 res = test_smtp_connection(acct, allow_prompt=False)
-                ok(f"{acct.name}: {res}")
+                ok(f"{acct.email}: {res}")
             except (MailError, ConfigError) as exc:
-                err(f"{acct.name}: {exc}")
+                err(f"{acct.email}: {exc}")
                 failed = True
         return 1 if failed else 0
 
@@ -770,7 +920,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # init
     p_init = sub.add_parser("init", help="Interactive wizard to configure an email account")
-    p_init.add_argument("--account", help="Profile name for this account")
+    p_init.add_argument("--account", help="Profile nickname for this account")
     p_init.add_argument("--default", action="store_true", help="Set as default account")
     p_init.add_argument("--no-test", action="store_true", help="Skip SMTP connection test prompt")
     p_init.set_defaults(func=cmd_init)
@@ -816,6 +966,35 @@ def build_parser() -> argparse.ArgumentParser:
     p_comp.add_argument("-y", "--yes", action="store_true", help="Skip confirmation prompt")
     p_comp.add_argument("--max-size-mb", type=float, default=25.0, help="Max total attachment size in MB (default: 25)")
     p_comp.set_defaults(func=cmd_compose)
+
+    # fetch (IMAP)
+    p_fetch = sub.add_parser("fetch", aliases=["inbox"], help="Fetch the latest emails via IMAP (e.g. `tmail fetch 20`)")
+    p_fetch.add_argument("count", nargs="?", type=int, default=20, help="Number of latest emails to fetch (default: 20)")
+    p_fetch.add_argument("-f", "--folder", default="INBOX", help="IMAP mailbox/folder (default: INBOX)")
+    p_fetch.add_argument("--unread", action="store_true", help="Only fetch unread messages")
+    p_fetch.add_argument("--from", dest="from_filter", help="Filter by sender address/name")
+    p_fetch.add_argument("--search", help="Filter messages matching text")
+    p_fetch.add_argument("--folders", action="store_true", help="List available IMAP folders")
+    p_fetch.add_argument("--account", help="Account profile to fetch from")
+    p_fetch.add_argument("--json", action="store_true", help="Output results as JSON")
+    p_fetch.set_defaults(func=cmd_fetch)
+
+    # read (IMAP)
+    p_read = sub.add_parser("read", help="Read a fetched email by UID (e.g. `tmail read 1042`)")
+    p_read.add_argument("uid", help="Message UID from `tmail fetch`")
+    p_read.add_argument("-f", "--folder", default="INBOX", help="IMAP mailbox/folder (default: INBOX)")
+    p_read.add_argument("--mark-read", action="store_true", help="Mark the email as read on the server")
+    p_read.add_argument(
+        "--save-attachments",
+        nargs="?",
+        const=".",
+        default=None,
+        metavar="DIR",
+        help="Save attachments to directory (default: current directory)",
+    )
+    p_read.add_argument("--account", help="Account profile to read from")
+    p_read.add_argument("--json", action="store_true", help="Output message as JSON")
+    p_read.set_defaults(func=cmd_read)
 
     # account
     p_acct = sub.add_parser("account", help="Manage configured email accounts")
@@ -918,7 +1097,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     try:
         return int(args.func(args))
-    except (ConfigError, MailError, ValueError, RuntimeError) as exc:
+    except (ConfigError, MailError, FetchError, ValueError, RuntimeError) as exc:
         err(str(exc))
         return 1
     except KeyboardInterrupt:

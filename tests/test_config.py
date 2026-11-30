@@ -13,7 +13,11 @@ from tmail.config import (
     AccountConfig,
     ConfigError,
     ConfigStore,
+    load_env_file,
+    normalize_secret,
     resolve_password,
+    save_env_var,
+    validate_account_name,
 )
 
 
@@ -112,11 +116,44 @@ class TestPasswordResolution(unittest.TestCase):
 
     def test_missing_password_non_interactive_raises(self) -> None:
         acct = AccountConfig(name="empty", email="u@ex.com", smtp_host="smtp.ex.com", password_mode="env")
-        with mock.patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("TMAIL_PASSWORD", None)
-            os.environ.pop("TMAIL_PASSWORD_EMPTY", None)
-            with self.assertRaises(ConfigError):
-                resolve_password(acct, allow_prompt=False)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("TMAIL_PASSWORD", None)
+                os.environ.pop("TMAIL_PASSWORD_EMPTY", None)
+                with self.assertRaises(ConfigError):
+                    resolve_password(acct, allow_prompt=False, config_dir=Path(tmpdir))
+
+    def test_dotenv_persistence_and_gmail_space_normalization(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_dir = Path(tmpdir)
+            save_env_var("TMAIL_PASSWORD_GMAIL", "abcd efgh ijkl mnop", config_dir=cfg_dir)
+            loaded = load_env_file(cfg_dir)
+            self.assertEqual(loaded["TMAIL_PASSWORD_GMAIL"], "abcd efgh ijkl mnop")
+
+            acct = AccountConfig(
+                name="gmail",
+                email="u@gmail.com",
+                smtp_host="smtp.gmail.com",
+                password_mode="env",
+            )
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("TMAIL_PASSWORD", None)
+                os.environ.pop("TMAIL_PASSWORD_GMAIL", None)
+                self.assertEqual(
+                    resolve_password(acct, allow_prompt=False, config_dir=cfg_dir),
+                    "abcdefghijklmnop",
+                )
+
+    def test_validate_account_name_rejects_spaces(self) -> None:
+        self.assertEqual(validate_account_name("work-1"), "work-1")
+        with self.assertRaises(ConfigError):
+            validate_account_name("abcd efgh ijkl mnop")
+
+    def test_effective_imap_inference(self) -> None:
+        acct = AccountConfig(name="g", email="u@gmail.com", smtp_host="smtp.gmail.com")
+        self.assertEqual(acct.effective_imap(), ("imap.gmail.com", 993, "ssl"))
+        self.assertEqual(normalize_secret("abcd efgh ijkl mnop", "smtp.gmail.com"), "abcdefghijklmnop")
+        self.assertEqual(normalize_secret("pass with space", "smtp.example.com"), "pass with space")
 
 
 if __name__ == "__main__":
