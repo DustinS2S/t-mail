@@ -16,13 +16,23 @@ Send emails with attachments, Markdown formatting, contact aliases, reusable tem
 
 ## Installation
 
+### Homebrew (macOS & Linux)
+```bash
+brew install dustins2s/tap/t-mail
+```
+Or tap first:
+```bash
+brew tap dustins2s/tap
+brew install t-mail
+```
+
 ### Termux (Android)
 ```bash
 pkg update && pkg install python git ca-certificates
 pip install git+https://github.com/DustinS2S/t-mail.git
 ```
 
-### Linux / macOS / Windows
+### pip / uv (Linux, macOS & Windows)
 With `pip` or `uv`:
 ```bash
 pip install git+https://github.com/DustinS2S/t-mail.git
