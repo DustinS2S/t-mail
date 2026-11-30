@@ -193,6 +193,35 @@ class TestCLI(unittest.TestCase):
         self.assertIn("Full message body here.", out)
         self.assertIn("spec.pdf", out)
 
+    def test_help_topics_and_help_all(self) -> None:
+        code, out = self._run(["help"])
+        self.assertEqual(code, 0)
+        self.assertIn("CORE WORKFLOW", out)
+        self.assertIn("tmail fetch 20", out)
+
+        code, out = self._run(["help", "examples"])
+        self.assertEqual(code, 0)
+        self.assertIn("t-mail Cookbook", out)
+
+        code, out = self._run(["help", "auth"])
+        self.assertEqual(code, 0)
+        self.assertIn("PASSWORD RESOLUTION ORDER", out)
+
+        code, out = self._run(["help", "termux"])
+        self.assertEqual(code, 0)
+        self.assertIn("termux-setup-storage", out)
+
+        code, out = self._run(["help", "send"])
+        self.assertEqual(code, 0)
+        self.assertIn("Examples:", out)
+        self.assertIn("--dry-run", out)
+
+        code, out = self._run(["--help-all"])
+        self.assertEqual(code, 0)
+        self.assertIn("CORE WORKFLOW", out)
+        self.assertIn("t-mail Cookbook", out)
+        self.assertIn("termux-setup-storage", out)
+
 
 if __name__ == "__main__":
     unittest.main()

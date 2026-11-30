@@ -27,6 +27,7 @@ from tmail.contacts import ContactStore
 from tmail.drafts import DraftStore
 from tmail.editor import compose_in_editor, compose_interactive, open_text_in_editor
 from tmail.fetcher import FetchError, fetch_emails, list_folders, read_email
+from tmail.help_docs import COMMAND_EPILOGS, MAIN_DESCRIPTION, MAIN_EPILOG, TOPIC_GUIDES
 from tmail.history import HistoryStore
 from tmail.mailer import (
     MailError,
@@ -906,30 +907,76 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
 
 # ---------------------------------------------------------------------------
-# Parser
+# help command & Parser
 # ---------------------------------------------------------------------------
 
+def cmd_help(args: argparse.Namespace) -> int:
+    topic = (args.topic or "").strip().lower()
+    if not topic or topic == "overview":
+        print(TOPIC_GUIDES["overview"])
+        return 0
+    if topic == "all":
+        for key in ("overview", "examples", "auth", "termux"):
+            print(TOPIC_GUIDES[key])
+        return 0
+    if topic in TOPIC_GUIDES:
+        print(TOPIC_GUIDES[topic])
+        return 0
+
+    subparsers_map = getattr(args, "_subparsers_map", {})
+    if topic in subparsers_map:
+        subparsers_map[topic].print_help()
+        return 0
+
+    topics = ", ".join(sorted(list(TOPIC_GUIDES.keys()) + ["all"]))
+    commands = ", ".join(sorted(subparsers_map.keys()))
+    err(f"Unknown help topic '{topic}'.")
+    info(f"Topics:   {topics}")
+    info(f"Commands: {commands}")
+    return 1
+
+
 def build_parser() -> argparse.ArgumentParser:
+    fmt = argparse.RawDescriptionHelpFormatter
     parser = argparse.ArgumentParser(
         prog="tmail",
-        description="Lightweight, zero-dependency CLI email client for terminal and Termux.",
+        description=MAIN_DESCRIPTION,
+        epilog=MAIN_EPILOG,
+        formatter_class=fmt,
     )
     parser.add_argument("-V", "--version", action="version", version=f"t-mail {__version__}")
+    parser.add_argument(
+        "--help-all",
+        action="store_true",
+        help="Show the complete offline manual (overview, cookbook, auth, and Termux guide)",
+    )
 
     sub = parser.add_subparsers(dest="command", metavar="<command>")
 
     # init
-    p_init = sub.add_parser("init", help="Interactive wizard to configure an email account")
-    p_init.add_argument("--account", help="Profile nickname for this account")
+    p_init = sub.add_parser(
+        "init",
+        help="Interactive wizard to configure an email account",
+        description="Configure SMTP + IMAP settings and password storage for an email account.",
+        epilog=COMMAND_EPILOGS["init"],
+        formatter_class=fmt,
+    )
+    p_init.add_argument("--account", help="Profile nickname for this account (e.g. gmail, work)")
     p_init.add_argument("--default", action="store_true", help="Set as default account")
     p_init.add_argument("--no-test", action="store_true", help="Skip SMTP connection test prompt")
     p_init.set_defaults(func=cmd_init)
 
     # send
-    p_send = sub.add_parser("send", help="Send an email directly from the command line")
+    p_send = sub.add_parser(
+        "send",
+        help="Send an email directly from the command line",
+        description="Send an email using flags, files, Markdown/HTML, piped stdin, templates, and attachments.",
+        epilog=COMMAND_EPILOGS["send"],
+        formatter_class=fmt,
+    )
     p_send.add_argument("-t", "--to", action="append", help="Recipient email or contact alias (repeatable)")
     p_send.add_argument("-c", "--cc", action="append", help="CC recipient or alias (repeatable)")
-    p_send.add_argument("-b", "--bcc", action="append", help="BCC recipient or alias (repeatable)")
+    p_send.add_argument("-b", "--bcc", action="append", help="BCC recipient or alias (repeatable, hidden in headers)")
     p_send.add_argument("-s", "--subject", help="Email subject")
     p_send.add_argument("-m", "--body", help="Message body text (or pipe via stdin)")
     p_send.add_argument("-f", "--body-file", help="Read message body from a file")
@@ -949,7 +996,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_send.set_defaults(func=cmd_send)
 
     # compose
-    p_comp = sub.add_parser("compose", help="Interactively compose an email in terminal or $EDITOR")
+    p_comp = sub.add_parser(
+        "compose",
+        help="Interactively compose an email in terminal or $EDITOR",
+        description="Compose an email step-by-step via terminal prompts or inside $EDITOR (nano/vim).",
+        epilog=COMMAND_EPILOGS["compose"],
+        formatter_class=fmt,
+    )
     p_comp.add_argument("-t", "--to", action="append", help="Prefill recipient(s)")
     p_comp.add_argument("-c", "--cc", action="append", help="Prefill CC recipient(s)")
     p_comp.add_argument("-b", "--bcc", action="append", help="Prefill BCC recipient(s)")
@@ -968,7 +1021,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_comp.set_defaults(func=cmd_compose)
 
     # fetch (IMAP)
-    p_fetch = sub.add_parser("fetch", aliases=["inbox"], help="Fetch the latest emails via IMAP (e.g. `tmail fetch 20`)")
+    p_fetch = sub.add_parser(
+        "fetch",
+        aliases=["inbox"],
+        help="Fetch the latest emails via IMAP (e.g. `tmail fetch 20`)",
+        description="Fetch headers for the latest N messages from an IMAP mailbox without marking them read.",
+        epilog=COMMAND_EPILOGS["fetch"],
+        formatter_class=fmt,
+    )
     p_fetch.add_argument("count", nargs="?", type=int, default=20, help="Number of latest emails to fetch (default: 20)")
     p_fetch.add_argument("-f", "--folder", default="INBOX", help="IMAP mailbox/folder (default: INBOX)")
     p_fetch.add_argument("--unread", action="store_true", help="Only fetch unread messages")
@@ -980,7 +1040,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_fetch.set_defaults(func=cmd_fetch)
 
     # read (IMAP)
-    p_read = sub.add_parser("read", help="Read a fetched email by UID (e.g. `tmail read 1042`)")
+    p_read = sub.add_parser(
+        "read",
+        help="Read a fetched email by UID (e.g. `tmail read 1042`)",
+        description="Display a full message by IMAP UID and optionally download its attachments.",
+        epilog=COMMAND_EPILOGS["read"],
+        formatter_class=fmt,
+    )
     p_read.add_argument("uid", help="Message UID from `tmail fetch`")
     p_read.add_argument("-f", "--folder", default="INBOX", help="IMAP mailbox/folder (default: INBOX)")
     p_read.add_argument("--mark-read", action="store_true", help="Mark the email as read on the server")
@@ -997,7 +1063,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_read.set_defaults(func=cmd_read)
 
     # account
-    p_acct = sub.add_parser("account", help="Manage configured email accounts")
+    p_acct = sub.add_parser(
+        "account",
+        help="Manage configured email accounts",
+        description="List, switch, inspect, test, or remove configured email accounts.",
+        epilog=COMMAND_EPILOGS["account"],
+        formatter_class=fmt,
+    )
     sub_acct = p_acct.add_subparsers(dest="account_action", required=True)
     sub_acct.add_parser("list", help="List configured accounts")
     p_acct_use = sub_acct.add_parser("use", help="Set the default account")
@@ -1011,7 +1083,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_acct.set_defaults(func=cmd_account)
 
     # contact
-    p_con = sub.add_parser("contact", help="Manage contact aliases and recipient groups")
+    p_con = sub.add_parser(
+        "contact",
+        help="Manage contact aliases and recipient groups",
+        description="Save short aliases or multi-recipient groups for use in -t/--to, -c/--cc, and -b/--bcc.",
+        epilog=COMMAND_EPILOGS["contact"],
+        formatter_class=fmt,
+    )
     sub_con = p_con.add_subparsers(dest="contact_action", required=True)
     p_con_add = sub_con.add_parser("add", help="Add or update a contact alias or group")
     p_con_add.add_argument("alias", help="Short alias (e.g. mom, team)")
@@ -1025,7 +1103,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_con.set_defaults(func=cmd_contact)
 
     # template
-    p_tpl = sub.add_parser("template", help="Manage reusable email templates")
+    p_tpl = sub.add_parser(
+        "template",
+        help="Manage reusable email templates",
+        description="Create and manage reusable templates with {{variable}} substitution.",
+        epilog=COMMAND_EPILOGS["template"],
+        formatter_class=fmt,
+    )
     sub_tpl = p_tpl.add_subparsers(dest="template_action", required=True)
     p_tpl_add = sub_tpl.add_parser("add", help="Create or update a template")
     p_tpl_add.add_argument("name", help="Template name")
@@ -1043,7 +1127,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_tpl.set_defaults(func=cmd_template)
 
     # signature
-    p_sig = sub.add_parser("signature", help="Manage default or per-account signatures")
+    p_sig = sub.add_parser(
+        "signature",
+        help="Manage default or per-account signatures",
+        description="Configure an automatic signature appended to outgoing emails.",
+        epilog=COMMAND_EPILOGS["signature"],
+        formatter_class=fmt,
+    )
     sub_sig = p_sig.add_subparsers(dest="signature_action", required=True)
     p_sig_set = sub_sig.add_parser("set", help="Set signature text")
     p_sig_set.add_argument("--account", help="Set signature for a specific account")
@@ -1057,7 +1147,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_sig.set_defaults(func=cmd_signature)
 
     # draft
-    p_dr = sub.add_parser("draft", help="Manage locally saved drafts")
+    p_dr = sub.add_parser(
+        "draft",
+        help="Manage locally saved drafts",
+        description="Inspect, send, or delete emails saved locally with `--draft`.",
+        epilog=COMMAND_EPILOGS["draft"],
+        formatter_class=fmt,
+    )
     sub_dr = p_dr.add_subparsers(dest="draft_action", required=True)
     sub_dr.add_parser("list", help="List saved drafts")
     p_dr_show = sub_dr.add_parser("show", help="Show a draft")
@@ -1073,16 +1169,40 @@ def build_parser() -> argparse.ArgumentParser:
     p_dr.set_defaults(func=cmd_draft)
 
     # history / log
-    p_hist = sub.add_parser("history", aliases=["log"], help="View local send history")
+    p_hist = sub.add_parser(
+        "history",
+        aliases=["log"],
+        help="View local send history",
+        description="View or export the local append-only send log (metadata only, no secrets).",
+        epilog=COMMAND_EPILOGS["history"],
+        formatter_class=fmt,
+    )
     p_hist.add_argument("-n", "--limit", type=int, default=20, help="Number of recent entries (default: 20)")
     p_hist.add_argument("--json", action="store_true", help="Output history as JSON")
     p_hist.add_argument("--clear", action="store_true", help="Clear history log")
     p_hist.set_defaults(func=cmd_history)
 
     # doctor
-    p_doc = sub.add_parser("doctor", help="Check environment, Termux CA bundle, and config health")
+    p_doc = sub.add_parser(
+        "doctor",
+        help="Check environment, Termux CA bundle, and config health",
+        description="Inspect Python runtime, Termux CA certs, config/.env permissions, and SMTP connectivity.",
+        epilog=COMMAND_EPILOGS["doctor"],
+        formatter_class=fmt,
+    )
     p_doc.add_argument("--test-smtp", action="store_true", help="Test SMTP login for all configured accounts")
     p_doc.set_defaults(func=cmd_doctor)
+
+    # help
+    p_help = sub.add_parser(
+        "help",
+        help="Show the full t-mail manual, cookbook, auth, or Termux guide",
+        description="Display detailed offline documentation for t-mail topics or any subcommand.",
+        epilog=COMMAND_EPILOGS["help"],
+        formatter_class=fmt,
+    )
+    p_help.add_argument("topic", nargs="?", help="Topic (examples, auth, termux, all) or command name")
+    p_help.set_defaults(func=cmd_help, _subparsers_map=sub.choices)
 
     return parser
 
@@ -1090,6 +1210,11 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+
+    if getattr(args, "help_all", False):
+        for key in ("overview", "examples", "auth", "termux"):
+            print(TOPIC_GUIDES[key])
+        return 0
 
     if not getattr(args, "command", None):
         parser.print_help()

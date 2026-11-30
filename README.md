@@ -1,21 +1,129 @@
-# t-mail
+<div align="center">
 
-A lightweight, **zero-dependency** CLI email client built for **terminal** and **Termux**.
+<pre>
+ ██████╗      ███╗   ███╗ █████╗ ██╗██╗     
+ ╚═██╔═╝      ████╗ ████║██╔══██╗██║██║     
+   ██║  █████╗██╔████╔██║███████║██║██║     
+   ██║  ╚════╝██║╚██╔╝██║██╔══██║██║██║     
+   ██║        ██║ ╚═╝ ██║██║  ██║██║███████╗
+   ╚═╝        ╚═╝     ╚═╝╚═╝  ╚═╝╚═╝╚══════╝
+</pre>
 
-Send and fetch emails with attachments, Markdown formatting, contact aliases, reusable templates, drafts, and signatures—without leaving your shell or wrestling with heavy TUI config files.
+<h3>Lightweight, zero-dependency CLI email client for Terminal &amp; Termux</h3>
 
-## Why t-mail?
+<p>
+  Send, fetch, and read emails with attachments, Markdown formatting, contact aliases,
+  reusable templates, drafts, and signatures — without ever leaving your shell.
+</p>
 
-- **Zero runtime dependencies** — pure Python 3.9+ standard library (`smtplib`, `imaplib`, `email`, `ssl`). Installs cleanly in seconds on Termux, Linux, macOS, and Windows with no native compilation.
-- **Zero-pain setup** — `tmail init` includes built-in SMTP + IMAP presets for Gmail, Outlook/Microsoft 365, Fastmail, iCloud, Yahoo, Proton Bridge, and custom servers, and saves your app password securely to a private `.env`.
-- **Fetch & read from terminal** — `tmail fetch 20`, `--unread`, `--search`, `tmail read <uid>`, and `--save-attachments` over IMAP.
-- **Ergonomic one-liners & pipes** — send inline text, files, Markdown, HTML, piped stdin, and multiple attachments from a single command.
-- **Simple built-in tooling** — contact aliases & groups, `{{variable}}` templates, per-account signatures, local drafts, dry-run previews, `$EDITOR` compose, and send history.
-- **Termux-ready** — automatically detects Termux CA certificates (`$PREFIX/etc/ssl/certs/ca-certificates.crt`) and locks config file permissions to `0600`.
+<p>
+  <a href="https://github.com/DustinS2S/t-mail/actions/workflows/ci.yml">
+    <img src="https://github.com/DustinS2S/t-mail/actions/workflows/ci.yml/badge.svg" alt="CI Status">
+  </a>
+  <a href="https://github.com/DustinS2S/homebrew-tap/actions/workflows/test.yml">
+    <img src="https://github.com/DustinS2S/homebrew-tap/actions/workflows/test.yml/badge.svg" alt="Homebrew CI">
+  </a>
+  <a href="https://github.com/DustinS2S/t-mail/releases/latest">
+    <img src="https://img.shields.io/github/v/release/DustinS2S/t-mail?color=0ea5e9" alt="Latest Release">
+  </a>
+  <img src="https://img.shields.io/badge/python-3.9%2B-3776ab?logo=python&logoColor=white" alt="Python 3.9+">
+  <img src="https://img.shields.io/badge/dependencies-0-22c55e" alt="Zero Dependencies">
+  <img src="https://img.shields.io/badge/Termux-ready-4ade80?logo=android&logoColor=white" alt="Termux Ready">
+  <a href="./LICENSE">
+    <img src="https://img.shields.io/badge/license-MIT-f59e0b" alt="MIT License">
+  </a>
+</p>
+
+<p>
+  <a href="#-installation">Installation</a> •
+  <a href="#-quick-start">Quick Start</a> •
+  <a href="#-fetching--reading-imap">Fetching &amp; Reading</a> •
+  <a href="#-sending--attachments">Sending</a> •
+  <a href="#-built-in-tooling">Tooling</a> •
+  <a href="#-termux-on-android">Termux</a> •
+  <a href="#-security--credentials">Security</a> •
+  <a href="#-cli-reference">CLI Reference</a>
+</p>
+
+</div>
 
 ---
 
-## Installation
+## ✨ See It in Action
+
+```text
+$ tmail init
+t-mail setup wizard
+Choose an email provider preset:
+  1) gmail     - Gmail / Google Workspace
+  2) outlook   - Outlook / Microsoft 365
+  3) fastmail  - Fastmail
+  ...
+[ok] Saved TMAIL_PASSWORD_GMAIL to ~/.config/tmail/.env (loaded automatically by tmail).
+[ok] Saved account 'gmail' (you@gmail.com) to ~/.config/tmail/config.json
+[ok] Connection succeeded: SMTP 250 2.0.0 OK
+
+$ tmail fetch 5
+you@gmail.com — INBOX (showing 5)
+UID   S  DATE              FROM                            SUBJECT                              SIZE
+----  -  ----------------  ------------------------------  -----------------------------------  -------
+1045  U  2026-11-30 13:10  GitHub <notifications@git...>   [t-mail] Release v0.2.1 published    6.4 KB
+1044     2026-11-30 11:42  Alice Smith <alice@example...>  Re: Quarterly report & attachments   14.2 KB
+1043     2026-11-30 09:05  Billing <billing@cloud.io>      Your November invoice is ready       18.9 KB
+Read a message: tmail read <UID>
+
+$ tmail send -t alice -s "Updated Pack" -f ./summary.md --markdown -a ./report.pdf -a ./data.csv
+[ok] Sent to Alice Smith <alice@example.com> with 2 attachment(s) from you@gmail.com.
+```
+
+---
+
+## 🎯 Why t-mail?
+
+Most terminal email tools force an awkward tradeoff: either **heavy TUI clients** with dozens of config lines and steep learning curves, or **bare-bones SMTP relays** that can't handle attachments, templates, or inbox reading cleanly.
+
+**t-mail** hits the sweet spot: fast, readable one-liners + interactive compose + IMAP inbox fetching + everyday tooling, powered strictly by Python's standard library.
+
+| Feature | **t-mail** | NeoMutt | aerc | Himalaya | msmtp |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Zero external dependencies** | ✅ Pure Python stdlib | ❌ C / libs | ❌ Go binary | ❌ Rust binary | ❌ C binary |
+| **30-second preset wizard (`init`)** | ✅ Built-in | ❌ Manual rc | ⚠️ Basic | ⚠️ TOML | ❌ Manual rc |
+| **One-liner attachments (`-a`)** | ✅ Auto MIME + cap | ✅ | ❌ TUI only | ⚠️ MML | ❌ Needs helper |
+| **Built-in Markdown → HTML** | ✅ `--markdown` | ❌ | ❌ | ⚠️ MML | ❌ |
+| **Fetch & read inbox (IMAP)** | ✅ `fetch` / `read` | ✅ TUI | ✅ TUI | ✅ CLI | ❌ Send-only |
+| **Contacts, groups & `{{vars}}` templates** | ✅ Built-in | ⚠️ Aliases | ❌ | ❌ | ❌ |
+| **Dry-run preview (`--dry-run`)** | ✅ Built-in | ❌ | ❌ | ❌ | ❌ |
+| **Termux CA certs & mobile ergonomics** | ✅ Auto-detected | ⚠️ Manual | ⚠️ Manual | ⚠️ Manual | ⚠️ Manual |
+
+---
+
+## 🏗️ How It Works
+
+```mermaid
+flowchart LR
+    CLI["tmail / t-mail CLI"] --> Setup["init & doctor\nProvider Presets + .env"]
+    CLI --> Tools["Built-in Tooling\nContacts · Templates · Drafts · Signatures"]
+    CLI --> Send["SMTP Engine (smtplib)\nPlain / HTML / Markdown + MIME Attachments"]
+    CLI --> Fetch["IMAP Engine (imaplib)\nfetch · read · search · save attachments"]
+
+    Creds["Credential Resolver\n1. Shell Env → 2. Private .env (0600)\n3. password_cmd → 4. Store → 5. Prompt"] --> Send
+    Creds --> Fetch
+
+    TLS["SSL/TLS Context\nSystem CAs + Termux CA Auto-Fallback"] --> Send
+    TLS --> Fetch
+
+    Send --> Log["history.jsonl\nLocal Send Audit Log"]
+```
+
+- **No hidden daemons, no background syncing, no bloat** — starts instantly, connects over TLS/STARTTLS, performs your command, and exits cleanly.
+- **Privacy-first MIME handling** — `Bcc` recipients are passed strictly in the SMTP envelope and never leaked into transmitted message headers; IMAP fetches use `BODY.PEEK` so listing or reading never marks unread messages as read unless you pass `--mark-read`.
+- **Single source of truth for help** — run `tmail --help`, `tmail <command> --help`, or `tmail help [examples|auth|termux]` anytime offline right inside your terminal.
+
+---
+
+## 📦 Installation
+
+Both `tmail` and `t-mail` commands are installed automatically.
 
 ### Homebrew (macOS & Linux)
 ```bash
@@ -26,159 +134,309 @@ Or tap first:
 brew tap dustins2s/tap
 brew install t-mail
 ```
+Upgrade anytime:
+```bash
+brew update && brew upgrade dustins2s/tap/t-mail
+```
 
 ### Termux (Android)
 ```bash
-pkg update && pkg install python git ca-certificates
+pkg update && pkg upgrade
+pkg install python git ca-certificates nano
 pip install git+https://github.com/DustinS2S/t-mail.git
 ```
 
-### pip / uv (Linux, macOS & Windows)
-With `pip` or `uv`:
+### `uv` / `pip` (Windows, Linux & macOS)
 ```bash
-pip install git+https://github.com/DustinS2S/t-mail.git
-# or
+# Isolated global CLI via uv (recommended)
 uv tool install git+https://github.com/DustinS2S/t-mail.git
+
+# Or via pip
+pip install git+https://github.com/DustinS2S/t-mail.git
 ```
 
-From a local clone:
+### From Source (Development)
 ```bash
 git clone https://github.com/DustinS2S/t-mail.git
 cd t-mail
 pip install -e .
 ```
 
-Both `tmail` and `t-mail` commands are installed.
+Verify your install:
+```bash
+tmail --version
+tmail doctor
+```
 
 ---
 
-## Quick Start
+## 🚀 Quick Start
 
-### 1. Configure an account
+### 1. Run the Interactive Setup Wizard
 ```bash
 tmail init
 ```
-Follow the prompts to choose a preset (e.g., `gmail`, `outlook`, `fastmail`, `custom`) and pick your password method:
-- **`env`** *(recommended)*: saves your app password securely to t-mail's private `.env` file (`0600` on Linux/macOS/Termux) and also respects shell environment variables (`TMAIL_PASSWORD_<ACCOUNT>` or `TMAIL_PASSWORD`)
-- **`cmd`**: runs a password manager command (e.g. `pass show email/gmail`)
-- **`store`**: saves in `config.json` (`0600` permissions on POSIX/Termux)
-- **`prompt`**: prompts interactively via `getpass` on each send/fetch
+Choose a built-in provider preset, confirm SMTP/IMAP hosts, and pick how t-mail reads your password. In **`env`** mode (the default), t-mail prompts securely (hidden input) and saves your app password to its private `.env` file (`chmod 600`), so every subsequent `tmail` command works immediately without manual exports.
 
-### 2. Fetch & read emails (IMAP)
+#### Built-in Provider Presets
+
+| Preset | SMTP Host | SMTP Port & TLS | IMAP Host | IMAP Port & TLS |
+| :--- | :--- | :--- | :--- | :--- |
+| `gmail` | `smtp.gmail.com` | `465` (SSL) | `imap.gmail.com` | `993` (SSL) |
+| `outlook` | `smtp.office365.com` | `587` (STARTTLS) | `outlook.office365.com` | `993` (SSL) |
+| `fastmail` | `smtp.fastmail.com` | `465` (SSL) | `imap.fastmail.com` | `993` (SSL) |
+| `icloud` | `smtp.mail.me.com` | `587` (STARTTLS) | `imap.mail.me.com` | `993` (SSL) |
+| `yahoo` | `smtp.mail.yahoo.com` | `465` (SSL) | `imap.mail.yahoo.com` | `993` (SSL) |
+| `proton` | `127.0.0.1` | `1025` (STARTTLS) | `127.0.0.1` | `1143` (STARTTLS) |
+| `custom` | *Your host* | *Custom* | *Optional* | *Custom* |
+
+> [!TIP]
+> **Using Gmail?** Enable **2-Step Verification** and create a 16-character **App Password** at [myaccount.google.com/apppasswords](https://myaccount.google.com/apppasswords). You can paste it straight with spaces (`abcd efgh ijkl mnop`) — t-mail normalizes it automatically.
+
+---
+
+## 📥 Fetching & Reading (IMAP)
+
+Fetch your inbox straight in the terminal without opening a browser or heavy TUI:
+
 ```bash
-# Fetch the latest 20 emails from INBOX
+# Fetch the latest 20 emails (default count is 20)
 tmail fetch 20
 
-# Only unread emails, or filter by sender / text
+# Fetch only unread messages
 tmail fetch 10 --unread
-tmail fetch 20 --from alice --search "invoice"
 
-# List available IMAP folders or fetch from a specific folder
+# Filter by sender or search text
+tmail fetch 20 --from github
+tmail fetch 20 --search "invoice"
+
+# List all IMAP folders and fetch from another folder
 tmail fetch --folders
-tmail fetch 10 --folder "[Gmail]/Sent Mail"
+tmail fetch 15 --folder "[Gmail]/Sent Mail"
 
-# Read a message by UID (and optionally save its attachments)
-tmail read 1042
-tmail read 1042 --save-attachments ./downloads --mark-read
+# Scriptable JSON output
+tmail fetch 10 --json
 ```
 
-### 3. Send your first email
+### Reading Messages & Saving Attachments
+```bash
+# Read message by UID (does not mark as read by default)
+tmail read 1042
+
+# Read and mark as seen on the server
+tmail read 1042 --mark-read
+
+# Download all attachments to a folder
+tmail read 1042 --save-attachments ./downloads
+```
+HTML-only emails are automatically converted into clean, readable plain text in your terminal.
+
+---
+
+## 📤 Sending & Attachments
+
+### Quick One-Liner
 ```bash
 tmail send -t alice@example.com -s "Hello" -m "Sent straight from my terminal."
 ```
 
-### 3. Send with attachments & Markdown
+### Multiple Recipients, CC, Private BCC & Attachments
 ```bash
 tmail send \
   -t alice@example.com \
-  -s "Weekly Report" \
-  --body-file ./status.md \
-  --markdown \
+  -t bob@example.com \
+  -c manager@example.com \
+  -b audit@example.com \
+  -s "Monthly Pack" \
+  -m "Please find this month's report and raw data attached." \
   -a ./report.pdf \
   -a ./metrics.csv
 ```
+- Attachments get automatic MIME detection and a safety cap (`--max-size-mb`, default `25 MB`).
+- `Bcc` addresses are sent strictly in the SMTP envelope and omitted from message headers.
 
-### 4. Pipe command output into an email
+### Markdown & HTML Emails
 ```bash
-git log -n 5 --oneline | tmail send -t team@example.com -s "Latest commits"
+# Converts Markdown into multipart text/plain + clean styled HTML
+tmail send -t alice@example.com -s "Weekly Update" -f ./update.md --markdown
+
+# Send raw HTML with automatic plain-text fallback
+tmail send -t alice@example.com -s "Newsletter" -f ./page.html --html
 ```
 
-### 5. Preview without sending (`--dry-run`)
+### Pipe Command Output Straight into Email
 ```bash
-tmail send -t alice@example.com -s "Test" -m "Preview me" -a file.txt --dry-run
+git log -n 10 --oneline | tmail send -t team -s "Latest commits"
+df -h | tmail send -t ops@example.com -s "Server disk status"
 ```
 
----
-
-## Built-in Tooling
-
-### Contact Aliases & Groups
+### Preview Before Sending (`--dry-run` / `--confirm`)
 ```bash
-# Single contact
-tmail contact add alice alice@example.com --name "Alice Smith"
-
-# Group alias
-tmail contact add team alice@example.com bob@example.com
-
-# Send using aliases
-tmail send -t alice -c team -s "Sync" -m "See you at 10!"
-```
-
-### Reusable Templates
-```bash
-tmail template add invoice \
-  -s "Invoice for {{month}}" \
-  -m "Hi {{client}}, please find attached the invoice for {{month}}." \
-  --markdown
-
-tmail send -t alice --template invoice --var client=Alice --var month=November -a invoice.pdf
+tmail send -t team -s "Launch" -f notes.md --markdown -a deck.pdf --dry-run
 ```
 
 ### Interactive & `$EDITOR` Compose
 ```bash
-# Prompt-based compose (great on mobile/Termux)
+# Step-by-step terminal prompts (great on mobile / Termux)
 tmail compose
 
-# Full header + body compose in nano / vim / $EDITOR
+# Full RFC822-style buffer in nano, vim, or $EDITOR
 tmail compose --edit
 ```
 
-### Drafts, Signatures & History
+---
+
+## 🧰 Built-in Tooling
+
+### Contact Aliases & Recipient Groups
+Stop retyping email addresses — save single aliases or multi-recipient groups:
 ```bash
-# Save a draft and send later
-tmail send -t alice -s "Draft idea" -m "Work in progress..." --draft
+tmail contact add alice alice@example.com --name "Alice Smith"
+tmail contact add team alice@example.com bob@example.com carol@example.com
+tmail contact list
+tmail contact search alice
+
+# Use aliases anywhere (-t, -c, -b)
+tmail send -t alice -c team -s "Standup" -m "Starting in 5 minutes."
+```
+
+### Reusable Templates with `{{variables}}`
+```bash
+tmail template add invoice \
+  -s "Invoice #{{num}} for {{month}}" \
+  -m "Hi {{client}}, please find attached invoice #{{num}} for {{month}}." \
+  --markdown
+
+tmail template list
+tmail template show invoice
+
+# Render and send in one command
+tmail send -t alice --template invoice \
+  --var num=104 --var month=November --var client=Alice \
+  -a ./invoice-104.pdf
+```
+
+### Signatures, Drafts, Multi-Account & History
+```bash
+# Default or per-account signatures (skip once with --no-signature)
+tmail signature set --text "Best, Dustin"
+tmail signature set --account work -f ./work-sig.txt
+
+# Save drafts locally and send them later
+tmail send -t alice -s "Proposal" -m "Work in progress..." --draft
 tmail draft list
+tmail draft show <draft-id>
 tmail draft send <draft-id>
 
-# Set a default (or --account specific) signature
-tmail signature set --text "Best, Dustin"
+# Switch between multiple accounts
+tmail account list
+tmail account use work
+tmail account test
 
-# View recent sent log
-tmail history -n 10
+# Inspect local send log (JSONL — never logs passwords or full bodies)
+tmail history -n 20
+tmail log --json
 
-# Run diagnostics (Termux CA, permissions, SMTP test)
+# Check environment health, permissions, Termux CA bundle & SMTP login
 tmail doctor --test-smtp
 ```
 
 ---
 
-## Configuration Directory
+## 📱 Termux on Android
 
-| Platform | Default Path |
-| :--- | :--- |
-| Linux / Termux / macOS | `~/.config/tmail/` (or `$XDG_CONFIG_HOME/tmail`) |
-| Windows | `%APPDATA%\tmail\` |
+t-mail was designed from day one to feel native in **Termux**:
 
-Override anytime with `TMAIL_CONFIG_DIR=/custom/path`.
+1. **Install in seconds** (zero C/Rust compilation needed):
+   ```bash
+   pkg update && pkg install python git ca-certificates nano
+   pip install git+https://github.com/DustinS2S/t-mail.git
+   ```
+2. **Grant storage access** to attach files from Android Downloads/Pictures or save fetched attachments:
+   ```bash
+   termux-setup-storage
+   tmail send -t friend@example.com -s "PDF" -m "Attached" -a ~/storage/downloads/doc.pdf
+   tmail read 1042 --save-attachments ~/storage/downloads
+   ```
+3. **Automatic Termux SSL support** — t-mail automatically detects `$PREFIX/etc/ssl/certs/ca-certificates.crt` if Python's default CA store is empty, and locks `config.json` & `.env` to `0600`.
+4. **Built-in mobile guide** — run `tmail help termux` anytime offline.
 
 ---
 
-## Development & Tests
+## 🔒 Security & Credentials
 
-```bash
-python -m unittest discover -s tests -v
+t-mail resolves passwords in strict priority order:
+
+| Priority | Source | Best For |
+| :---: | :--- | :--- |
+| **1** | Shell environment variable (`TMAIL_PASSWORD_<ACCOUNT>` → `TMAIL_PASSWORD`) | CI pipelines, temporary overrides |
+| **2** | Private `.env` (`~/.config/tmail/.env`, `chmod 600`) | Default `tmail init` experience — works across sessions while keeping `config.json` secret-free |
+| **3** | External command (`password_cmd`, e.g. `pass show email/gmail`, `op read ...`) | Password manager users |
+| **4** | Stored in `config.json` (`chmod 600`, mode `store`) | Simple single-file setups |
+| **5** | Interactive hidden `getpass` prompt (mode `prompt`) | Shared machines / zero persistence |
+
+- Passwords are **never** printed in `send` confirmations, `account show`, `history.jsonl`, or error messages.
+- Passwords are resolved **before** opening SMTP/IMAP sockets so interactive prompts never cause server idle timeouts.
+
+---
+
+## 📖 CLI Reference
+
+Run `tmail --help`, `tmail <command> --help`, or `tmail help [topic]` for full flags and copy-pasteable examples.
+
+| Command | Alias | Description |
+| :--- | :---: | :--- |
+| `tmail init` | — | Interactive setup wizard (SMTP + IMAP presets + private `.env`) |
+| `tmail send` | — | Send an email via flags, files, stdin pipe, templates & attachments |
+| `tmail compose` | — | Interactive prompt or `$EDITOR` compose workflow |
+| `tmail fetch [N]` | `inbox` | Fetch latest `N` emails via IMAP (`--unread`, `--from`, `--search`, `--folders`, `--json`) |
+| `tmail read <UID>` | — | Read a message by UID (`--mark-read`, `--save-attachments [DIR]`, `--json`) |
+| `tmail account` | — | `list`, `use`, `show`, `test`, `remove` configured accounts |
+| `tmail contact` | — | `add`, `list`, `search`, `remove` contact aliases & groups |
+| `tmail template` | — | `add`, `list`, `show`, `remove` reusable `{{variable}}` templates |
+| `tmail signature` | — | `set`, `show`, `clear` default or per-account signatures |
+| `tmail draft` | — | `list`, `show`, `send`, `remove` locally saved drafts |
+| `tmail history` | `log` | View or export local sent-email log (`-n`, `--json`, `--clear`) |
+| `tmail doctor` | — | Inspect Python, Termux CA certs, config/`.env` permissions & SMTP |
+| `tmail help [topic]` | — | Built-in manual & topic guides (`examples`, `auth`, `termux`, or any command) |
+
+### Environment Variables
+
+| Variable | Purpose |
+| :--- | :--- |
+| `TMAIL_CONFIG_DIR` | Override config directory (`~/.config/tmail` on Linux/macOS/Termux, `%APPDATA%\tmail` on Windows) |
+| `TMAIL_PASSWORD_<ACCOUNT>` | Account-specific password override (highest precedence) |
+| `TMAIL_PASSWORD` | Fallback password override |
+| `TMAIL_EDITOR` / `VISUAL` / `EDITOR` | Text editor used by `--edit` (falls back to `nano`, `vim`, `vi`, `notepad`) |
+| `NO_COLOR` / `FORCE_COLOR` | Disable or force ANSI terminal colors |
+
+### Config Directory Layout
+```text
+~/.config/tmail/           # (%APPDATA%\tmail\ on Windows)
+├── config.json            # Account profiles & signatures (0600)
+├── .env                   # Private app passwords from `tmail init` (0600)
+├── contacts.json          # Contact aliases & recipient groups
+├── templates.json         # Saved {{variable}} templates
+├── drafts/                # Locally saved unsent drafts (<id>.json)
+└── history.jsonl          # Local send log (metadata only, no secrets)
 ```
 
-## License
+---
 
-MIT
+## 🧪 Development & Tests
+
+Tests use Python's built-in `unittest` module — zero test dependencies required:
+
+```bash
+git clone https://github.com/DustinS2S/t-mail.git
+cd t-mail
+PYTHONPATH=src python -m unittest discover -s tests -v
+```
+
+GitHub Actions automatically runs the full suite across **Ubuntu, macOS, and Windows** (Python 3.11–3.13), and the [Homebrew tap](https://github.com/DustinS2S/homebrew-tap) runs live macOS `brew install` + `brew test` on every formula update.
+
+---
+
+## 📄 License
+
+Released under the [MIT License](./LICENSE).
