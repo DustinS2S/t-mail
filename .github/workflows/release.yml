@@ -1,0 +1,153 @@
+name: Auto Release & Homebrew Update
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Version bump strategy
+        required: false
+        default: auto
+        type: choice
+        options:
+          - auto
+          - patch
+          - minor
+          - major
+
+concurrency:
+  group: auto-release-main
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (!startsWith(github.event.head_commit.message, 'chore(release):') &&
+      github.actor != 'github-actions[bot]')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install package
+        run: python -m pip install -e .
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -v
+      - name: Verify CLI entrypoint
+        run: tmail --version && tmail doctor
+
+  release:
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.bump.outputs.version }}
+      tag: ${{ steps.bump.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: main
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Bump version
+        id: bump
+        run: |
+          python .github/scripts/bump_version.py bump \
+            --requested "${{ inputs.bump || 'auto' }}" \
+            --github-output "$GITHUB_OUTPUT"
+      - name: Re-verify tests and version
+        run: |
+          python -m pip install -e .
+          python -m unittest discover -s tests -v
+          VERSION_OUTPUT="$(tmail --version)"
+          echo "$VERSION_OUTPUT"
+          echo "$VERSION_OUTPUT" | grep -Fq "${{ steps.bump.outputs.version }}"
+      - name: Commit bump, tag, and push
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if [ "${{ steps.bump.outputs.changed }}" = "true" ]; then
+            git add pyproject.toml src/tmail/__init__.py
+            git commit -m "chore(release): ${{ steps.bump.outputs.tag }} [skip ci]"
+            git push origin HEAD:main
+          fi
+          git tag -a "${{ steps.bump.outputs.tag }}" -m "Release ${{ steps.bump.outputs.tag }}"
+          git push origin "${{ steps.bump.outputs.tag }}"
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${{ steps.bump.outputs.tag }}" \
+            --title "t-mail ${{ steps.bump.outputs.tag }}" \
+            --generate-notes
+
+  update-homebrew:
+    needs: release
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.release.outputs.version }}
+      TAG: ${{ needs.release.outputs.tag }}
+      HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+    steps:
+      - name: Check HOMEBREW_TAP_TOKEN
+        run: |
+          if [ -z "$HOMEBREW_TAP_TOKEN" ]; then
+            echo "::error::Missing HOMEBREW_TAP_TOKEN secret. Add a fine-grained PAT with Contents (Read and write) permission on DustinS2S/homebrew-tap as repository secret HOMEBREW_TAP_TOKEN in DustinS2S/t-mail, then re-run this job."
+            exit 1
+          fi
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.release.outputs.tag }}
+          path: t-mail
+      - uses: actions/checkout@v4
+        with:
+          repository: DustinS2S/homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: homebrew-tap
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Download release tarball and update formula
+        run: |
+          TARBALL_URL="https://github.com/DustinS2S/t-mail/archive/refs/tags/${TAG}.tar.gz"
+          ARCHIVE_FILE="/tmp/t-mail-${TAG}.tar.gz"
+          downloaded=false
+          for attempt in 1 2 3 4 5 6; do
+            if curl -fsSL "$TARBALL_URL" -o "$ARCHIVE_FILE"; then
+              downloaded=true
+              break
+            fi
+            echo "Attempt ${attempt} failed; retrying in 5s..."
+            sleep 5
+          done
+          if [ "$downloaded" != "true" ]; then
+            echo "::error::Failed to download release tarball from $TARBALL_URL"
+            exit 1
+          fi
+          SHA256="$(sha256sum "$ARCHIVE_FILE" | awk '{print $1}')"
+          echo "Computed SHA256: $SHA256"
+          python t-mail/.github/scripts/bump_version.py formula \
+            --path homebrew-tap/Formula/t-mail.rb \
+            --version "$VERSION" \
+            --sha256 "$SHA256"
+      - name: Commit and push formula update
+        working-directory: homebrew-tap
+        run: |
+          if git diff --quiet Formula/t-mail.rb; then
+            echo "Formula/t-mail.rb already up to date."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/t-mail.rb
+          git commit -m "t-mail ${VERSION}"
+          git push origin main
