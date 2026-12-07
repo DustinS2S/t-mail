@@ -556,6 +556,8 @@ def cmd_fetch(args: argparse.Namespace) -> int:
         unread=args.unread,
         from_filter=args.from_filter or "",
         search_query=args.search or "",
+        with_body=args.with_body,
+        preview_chars=args.preview,
     )
     save_fetch_cache(account.name, args.folder, emails, store.config_dir)
 
@@ -572,23 +574,54 @@ def cmd_fetch(args: argparse.Namespace) -> int:
         info(f"No messages found in {args.folder} for {account.email}.")
         return 0
 
+    if args.with_body:
+        print(bold(f"{account.email} — {args.folder} (showing {len(emails)})"))
+        for idx, e in enumerate(emails, start=1):
+            flag = ("U" if not e.seen else " ") + ("*" if e.flagged else " ")
+            flag_str = flag.strip() or "-"
+            print(bold(f"─── #{idx} (UID {e.uid}, {flag_str}) ───────────────────────────"))
+            print(f"{cyan('From:')}     {e.sender}")
+            if e.to:
+                print(f"{cyan('To:')}       {e.to}")
+            if e.cc:
+                print(f"{cyan('Cc:')}       {e.cc}")
+            print(f"{cyan('Date:')}     {e.date or '-'}")
+            print(f"{cyan('Subject:')}  {e.subject}")
+            if e.attachments:
+                att_str = ", ".join(
+                    f"{att['filename']} ({format_size(int(att.get('size', 0)))})"
+                    for att in e.attachments
+                )
+                print(f"{cyan('Attach:')}   {att_str}")
+            print(dim("─────────────────────────────────────────────────"))
+            print(e.body_text if e.body_text else dim("(empty body)"))
+            print()
+        print(dim("Quick actions: tmail read 1  |  tmail reply 1  |  tmail forward 1 -t ...  |  tmail archive 1"))
+        return 0
+
     rows = []
+    include_preview = args.preview is not None
     for idx, e in enumerate(emails, start=1):
         flag = ("U" if not e.seen else " ") + ("*" if e.flagged else " ")
-        rows.append(
-            [
-                str(idx),
-                e.uid,
-                flag.strip() or "-",
-                e.date or "-",
-                _truncate(e.sender, 28),
-                _truncate(e.subject, 44),
-                format_size(e.size) if e.size else "-",
-            ]
-        )
+        row = [
+            str(idx),
+            e.uid,
+            flag.strip() or "-",
+            e.date or "-",
+            _truncate(e.sender, 28),
+            _truncate(e.subject, 44),
+            format_size(e.size) if e.size else "-",
+        ]
+        if include_preview:
+            row.append(_truncate(e.preview or "", 48) if e.preview else "-")
+        rows.append(row)
+
+    headers = ["#", "UID", "FL", "DATE", "FROM", "SUBJECT", "SIZE"]
+    if include_preview:
+        headers.append("PREVIEW")
 
     print(bold(f"{account.email} — {args.folder} (showing {len(emails)})"))
-    print(format_table(["#", "UID", "FL", "DATE", "FROM", "SUBJECT", "SIZE"], rows))
+    print(format_table(headers, rows))
     print(dim("Quick actions: tmail read 1  |  tmail reply 1  |  tmail forward 1 -t ...  |  tmail archive 1"))
     return 0
 
@@ -1556,6 +1589,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_fetch.add_argument("--from", dest="from_filter", help="Filter by sender address/name")
     p_fetch.add_argument("--search", help="Filter messages matching text")
     p_fetch.add_argument("--folders", action="store_true", help="List available IMAP folders")
+    p_fetch.add_argument(
+        "--with-body",
+        action="store_true",
+        help="Include parsed email bodies and attachment metadata in a single IMAP fetch (uses BODY.PEEK)",
+    )
+    p_fetch.add_argument(
+        "--preview",
+        nargs="?",
+        const=140,
+        default=None,
+        type=int,
+        metavar="CHARS",
+        help="Include a truncated plain-text body snippet (default: 140 chars; uses BODY.PEEK)",
+    )
     p_fetch.add_argument("--account", help="Account profile to fetch from")
     p_fetch.add_argument("--json", action="store_true", help="Output results as JSON")
     p_fetch.set_defaults(func=cmd_fetch)

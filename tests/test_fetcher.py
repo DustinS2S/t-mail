@@ -78,7 +78,110 @@ class TestFetcher(unittest.TestCase):
         self.assertFalse(emails[0].seen)
         self.assertEqual(emails[1].uid, "102")
         self.assertTrue(emails[1].seen)
+        default_dict = emails[0].to_dict()
+        for absent_key in ("body_text", "body_html", "preview", "attachments", "reply_to", "message_id", "references"):
+            self.assertNotIn(absent_key, default_dict)
         client.logout.assert_called_once()
+
+    @mock.patch("tmail.fetcher.imaplib.IMAP4_SSL")
+    def test_fetch_with_body_single_batch_peek_and_attachments(self, mock_imap_cls) -> None:
+        raw_plain = _sample_raw_email(
+            sender="Bob <bob@ex.com>",
+            subject="Plain With Attachment",
+            body="First message plain body.",
+            attachment=("report.txt", b"1234567890"),
+        )
+        raw_html_msg = EmailMessage()
+        raw_html_msg["From"] = "Alice <alice@ex.com>"
+        raw_html_msg["To"] = "me@example.com"
+        raw_html_msg["Reply-To"] = "reply@ex.com"
+        raw_html_msg["Message-ID"] = "<msg-202@ex.com>"
+        raw_html_msg["References"] = "<msg-100@ex.com>"
+        raw_html_msg["Subject"] = "HTML Message"
+        raw_html_msg["Date"] = "Mon, 30 Nov 2026 11:00:00 +0000"
+        raw_html_msg.set_content("<p>Hello <b>world</b>!</p>", subtype="html")
+        raw_html = raw_html_msg.as_bytes()
+
+        client = mock_imap_cls.return_value
+        client.select.return_value = ("OK", [b"2"])
+        client.uid.side_effect = [
+            ("OK", [b"201 202"]),
+            (
+                "OK",
+                [
+                    (b"1 (UID 201 FLAGS (\\Seen) RFC822.SIZE 512 BODY[] {512}", raw_plain),
+                    b")",
+                    (b"2 (UID 202 FLAGS () RFC822.SIZE 420 BODY[] {420}", raw_html),
+                    b")",
+                ],
+            ),
+        ]
+
+        emails = fetch_emails(self.acct, count=2, with_body=True)
+        client.select.assert_called_once_with("INBOX", readonly=True)
+        self.assertEqual(client.uid.call_count, 2)
+        self.assertEqual(
+            client.uid.call_args_list[1].args,
+            ("fetch", "201,202", "(UID FLAGS RFC822.SIZE BODY.PEEK[])"),
+        )
+
+        self.assertEqual(len(emails), 2)
+        # Newest first: 202 then 201
+        newest = emails[0].to_dict()
+        self.assertEqual(newest["uid"], "202")
+        self.assertEqual(newest["reply_to"], "reply@ex.com")
+        self.assertEqual(newest["message_id"], "<msg-202@ex.com>")
+        self.assertEqual(newest["references"], "<msg-100@ex.com>")
+        self.assertIn("Hello", newest["body_text"])
+        self.assertIn("world", newest["body_text"])
+        self.assertIn("<p>Hello", newest["body_html"])
+        self.assertEqual(newest["attachments"], [])
+        self.assertNotIn("preview", newest)
+
+        older = emails[1].to_dict()
+        self.assertEqual(older["uid"], "201")
+        self.assertEqual(older["body_text"], "First message plain body.")
+        self.assertEqual(older["body_html"], "")
+        self.assertEqual(
+            older["attachments"],
+            [{"filename": "report.txt", "content_type": "text/plain", "size": 10}],
+        )
+
+    @mock.patch("tmail.fetcher.imaplib.IMAP4_SSL")
+    def test_fetch_with_preview_truncates_and_validates(self, mock_imap_cls) -> None:
+        raw = _sample_raw_email(
+            subject="Long Body",
+            body="Line one\n\n   line   two   with extra   text beyond limit",
+            attachment=("data.csv", b"a,b\n1,2\n"),
+        )
+        client = mock_imap_cls.return_value
+        client.select.return_value = ("OK", [b"1"])
+        client.uid.side_effect = [
+            ("OK", [b"301"]),
+            (
+                "OK",
+                [
+                    (b"1 (UID 301 FLAGS () RFC822.SIZE 300 BODY[] {300}", raw),
+                    b")",
+                ],
+            ),
+        ]
+
+        emails = fetch_emails(self.acct, count=1, preview_chars=25)
+        self.assertEqual(len(emails), 1)
+        payload = emails[0].to_dict()
+        self.assertEqual(payload["preview"], "Line one line two with e…")
+        self.assertNotIn("body_text", payload)
+        self.assertNotIn("body_html", payload)
+        self.assertEqual(
+            payload["attachments"],
+            [{"filename": "data.csv", "content_type": "text/plain", "size": 8}],
+        )
+
+        with self.assertRaises(FetchError):
+            fetch_emails(self.acct, count=1, preview_chars=0)
+        with self.assertRaises(FetchError):
+            fetch_emails(self.acct, count=1, preview_chars=-5)
 
     @mock.patch("tmail.fetcher.imaplib.IMAP4_SSL")
     def test_read_email_and_save_attachments(self, mock_imap_cls) -> None:

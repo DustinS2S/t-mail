@@ -29,6 +29,16 @@ class FetchError(Exception):
 
 
 @dataclass
+class AttachmentMeta:
+    filename: str
+    content_type: str
+    size: int
+
+    def to_dict(self) -> Dict[str, object]:
+        return asdict(self)
+
+
+@dataclass
 class EmailSummary:
     uid: str
     sender: str
@@ -39,9 +49,31 @@ class EmailSummary:
     size: int = 0
     to: str = ""
     cc: str = ""
+    reply_to: Optional[str] = None
+    message_id: Optional[str] = None
+    references: Optional[str] = None
+    body_text: Optional[str] = None
+    body_html: Optional[str] = None
+    preview: Optional[str] = None
+    attachments: Optional[List[Dict[str, object]]] = None
 
     def to_dict(self) -> Dict[str, object]:
-        return asdict(self)
+        data: Dict[str, object] = {
+            "uid": self.uid,
+            "sender": self.sender,
+            "subject": self.subject,
+            "date": self.date,
+            "seen": self.seen,
+            "flagged": self.flagged,
+            "size": self.size,
+            "to": self.to,
+            "cc": self.cc,
+        }
+        for key in ("reply_to", "message_id", "references", "body_text", "body_html", "preview", "attachments"):
+            val = getattr(self, key)
+            if val is not None:
+                data[key] = val
+        return data
 
 
 @dataclass
@@ -377,6 +409,15 @@ def _find_special_folder(client, *, special_flags: Sequence[str], fallback_names
     return None
 
 
+def _make_preview(text: str, max_chars: int) -> str:
+    collapsed = " ".join(text.split())
+    if len(collapsed) <= max_chars:
+        return collapsed
+    if max_chars <= 1:
+        return collapsed[:max_chars]
+    return collapsed[: max_chars - 1].rstrip() + "…"
+
+
 def fetch_emails(
     account: AccountConfig,
     *,
@@ -385,12 +426,18 @@ def fetch_emails(
     unread: bool = False,
     from_filter: str = "",
     search_query: str = "",
+    with_body: bool = False,
+    preview_chars: Optional[int] = None,
     password: Optional[str] = None,
     allow_prompt: bool = True,
 ) -> List[EmailSummary]:
-    """Fetch headers for the latest `count` messages from an IMAP mailbox (newest first)."""
+    """Fetch headers (and optionally bodies/previews) for the latest `count` messages from an IMAP mailbox."""
     if count <= 0:
         raise FetchError("Fetch count must be a positive integer.")
+    if preview_chars is not None and preview_chars <= 0:
+        raise FetchError("Preview length must be a positive integer.")
+
+    include_full = with_body or (preview_chars is not None)
 
     client = _open_imap(account, password=password, allow_prompt=allow_prompt)
     try:
@@ -414,21 +461,43 @@ def fetch_emails(
         selected_uids = raw_uids[-count:]
         uid_set = ",".join(selected_uids)
 
-        status, fetched = client.uid(
-            "fetch",
-            uid_set,
-            "(UID FLAGS RFC822.SIZE BODY.PEEK[HEADER.FIELDS (FROM TO CC SUBJECT DATE)])",
+        fetch_spec = (
+            "(UID FLAGS RFC822.SIZE BODY.PEEK[])"
+            if include_full
+            else "(UID FLAGS RFC822.SIZE BODY.PEEK[HEADER.FIELDS (FROM TO CC SUBJECT DATE)])"
         )
+        status, fetched = client.uid("fetch", uid_set, fetch_spec)
         if status != "OK" or not fetched:
-            raise FetchError("Failed to fetch message headers from IMAP server.")
+            raise FetchError(
+                "Failed to fetch messages from IMAP server."
+                if include_full
+                else "Failed to fetch message headers from IMAP server."
+            )
 
         by_uid: Dict[str, EmailSummary] = {}
         for item in fetched:
             if not isinstance(item, tuple) or len(item) < 2:
                 continue
-            meta_bytes, header_bytes = item[0], item[1]
+            meta_bytes, raw_bytes = item[0], item[1]
             uid, seen, flagged, size = _parse_uid_flags_size(meta_bytes)
-            msg = email.message_from_bytes(header_bytes, policy=policy.default)
+            msg = email.message_from_bytes(raw_bytes, policy=policy.default)
+
+            extra_fields: Dict[str, object] = {}
+            resolved_size = size
+            if include_full:
+                resolved_size = size or len(raw_bytes)
+                body_text, body_html, _, _, att_meta = _extract_message_content(msg)
+                att_dicts = [meta.to_dict() for meta in att_meta]
+                extra_fields["attachments"] = att_dicts
+                if with_body:
+                    extra_fields["reply_to"] = _clean_header(msg.get("Reply-To", ""))
+                    extra_fields["message_id"] = _clean_header(msg.get("Message-ID", ""))
+                    extra_fields["references"] = _clean_header(msg.get("References", ""))
+                    extra_fields["body_text"] = body_text
+                    extra_fields["body_html"] = body_html
+                if preview_chars is not None:
+                    extra_fields["preview"] = _make_preview(body_text, preview_chars)
+
             summary = EmailSummary(
                 uid=uid,
                 sender=_clean_header(msg.get("From", "")),
@@ -438,7 +507,8 @@ def fetch_emails(
                 date=_format_date(_clean_header(msg.get("Date", ""))),
                 seen=seen,
                 flagged=flagged,
-                size=size,
+                size=resolved_size,
+                **extra_fields,
             )
             if uid:
                 by_uid[uid] = summary
@@ -456,11 +526,14 @@ def fetch_emails(
         _safe_logout(client)
 
 
-def _extract_body_and_attachments(msg: Message) -> Tuple[str, str, List[str], List[Tuple[str, bytes]]]:
+def _extract_message_content(
+    msg: Message,
+) -> Tuple[str, str, List[str], List[Tuple[str, bytes]], List[AttachmentMeta]]:
     plain_parts: List[str] = []
     html_parts: List[str] = []
     att_names: List[str] = []
     att_payloads: List[Tuple[str, bytes]] = []
+    att_meta: List[AttachmentMeta] = []
 
     if msg.is_multipart():
         for part in msg.walk():
@@ -475,6 +548,13 @@ def _extract_body_and_attachments(msg: Message) -> Tuple[str, str, List[str], Li
                 name = _clean_header(filename) or f"attachment-{len(att_names) + 1}"
                 att_names.append(name)
                 att_payloads.append((name, raw))
+                att_meta.append(
+                    AttachmentMeta(
+                        filename=name,
+                        content_type=ctype or "application/octet-stream",
+                        size=len(raw),
+                    )
+                )
                 continue
 
             if ctype == "text/plain":
@@ -505,6 +585,11 @@ def _extract_body_and_attachments(msg: Message) -> Tuple[str, str, List[str], Li
     plain_text = "\n".join(plain_parts).strip()
     if not plain_text and html_text:
         plain_text = html_to_plain(html_text)
+    return plain_text, html_text, att_names, att_payloads, att_meta
+
+
+def _extract_body_and_attachments(msg: Message) -> Tuple[str, str, List[str], List[Tuple[str, bytes]]]:
+    plain_text, html_text, att_names, att_payloads, _ = _extract_message_content(msg)
     return plain_text, html_text, att_names, att_payloads
 
 
