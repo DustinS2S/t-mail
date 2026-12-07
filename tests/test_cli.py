@@ -174,6 +174,55 @@ class TestCLI(unittest.TestCase):
         parsed = json.loads(json_out)
         self.assertEqual(parsed[0]["uid"], "901")
 
+    @mock.patch("tmail.cli.fetch_emails")
+    def test_fetch_cli_with_body_and_preview_json_and_text(self, mock_fetch) -> None:
+        from tmail.fetcher import EmailSummary
+
+        mock_fetch.return_value = [
+            EmailSummary(
+                uid="902",
+                sender="Alice <alice@example.com>",
+                to="sender@example.com",
+                subject="Release Notes",
+                date="2026-12-03 08:30",
+                seen=False,
+                size=2048,
+                body_text="Full body content for issue #1.",
+                body_html="<p>Full body content for issue #1.</p>",
+                preview="Full body content...",
+                attachments=[{"filename": "notes.txt", "content_type": "text/plain", "size": 512}],
+            )
+        ]
+
+        code, json_out = self._run(["fetch", "10", "--with-body", "--json"])
+        self.assertEqual(code, 0)
+        _, kwargs = mock_fetch.call_args
+        self.assertTrue(kwargs["with_body"])
+        self.assertIsNone(kwargs["preview_chars"])
+        parsed = json.loads(json_out)
+        self.assertEqual(parsed[0]["body_text"], "Full body content for issue #1.")
+        self.assertEqual(parsed[0]["attachments"][0]["filename"], "notes.txt")
+
+        code, preview_json = self._run(["fetch", "10", "--preview", "80", "--json"])
+        self.assertEqual(code, 0)
+        _, kwargs = mock_fetch.call_args
+        self.assertFalse(kwargs["with_body"])
+        self.assertEqual(kwargs["preview_chars"], 80)
+        self.assertEqual(json.loads(preview_json)[0]["preview"], "Full body content...")
+
+        code, body_out = self._run(["fetch", "5", "--with-body"])
+        self.assertEqual(code, 0)
+        self.assertIn("UID 902", body_out)
+        self.assertIn("Full body content for issue #1.", body_out)
+        self.assertIn("notes.txt (512 B)", body_out)
+
+        code, prev_out = self._run(["fetch", "5", "--preview"])
+        self.assertEqual(code, 0)
+        _, kwargs = mock_fetch.call_args
+        self.assertEqual(kwargs["preview_chars"], 140)
+        self.assertIn("PREVIEW", prev_out)
+        self.assertIn("Full body content...", prev_out)
+
     @mock.patch("tmail.cli.read_email")
     def test_read_cli(self, mock_read) -> None:
         from tmail.fetcher import FetchedEmail

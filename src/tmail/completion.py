@@ -67,7 +67,7 @@ _tmail_complete() {
             COMPREPLY=( $(compgen -W "-t --to -c --cc -b --bcc -s --subject -m --body -f --body-file -a --attach --inline --zip --md --markdown --html --template --var --account --reply-to --no-signature -e --edit --draft --dry-run --confirm --max-size-mb" -- "$cur") )
             ;;
         fetch|inbox)
-            COMPREPLY=( $(compgen -W "-f --folder --unread --from --search --folders --account --json" -- "$cur") )
+            COMPREPLY=( $(compgen -W "-f --folder --unread --from --search --folders --with-body --preview --account --json" -- "$cur") )
             ;;
         read)
             COMPREPLY=( $(compgen -W "-f --folder --mark-read --save-attachments --account --json" -- "$cur") )

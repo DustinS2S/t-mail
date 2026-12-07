@@ -105,6 +105,8 @@ Examples:
   tmail fetch --folders                List all available IMAP folders on your account
   tmail fetch 15 -f "[Gmail]/Sent Mail" Fetch from a specific folder
   tmail fetch 10 --json                Machine-readable JSON output for scripts/jq
+  tmail fetch 20 --with-body --json    Fetch headers, parsed bodies, and attachment metadata in one batch
+  tmail fetch 20 --preview 120 --json  Include a truncated plain-text preview snippet per message
 
 Notes:
   - Uses IMAP BODY.PEEK so fetching never marks unread emails as read.

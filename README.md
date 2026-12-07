@@ -216,6 +216,10 @@ tmail fetch 15 --folder "[Gmail]/Sent Mail"
 
 # Scriptable JSON output
 tmail fetch 10 --json
+
+# Include parsed email bodies + attachment metadata, or a compact snippet, in one IMAP batch
+tmail fetch 20 --with-body --json
+tmail fetch 20 --preview 120 --json
 ```
 
 ### Reading, Replying, Forwarding & Inbox Triage
