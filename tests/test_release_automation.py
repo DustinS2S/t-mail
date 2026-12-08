@@ -125,6 +125,31 @@ class TestReleaseAutomation(unittest.TestCase):
             with self.assertRaises(ValueError):
                 bump_version.update_homebrew_formula(broken, "0.4.2", new_sha)
 
+    def test_extract_closing_issue_and_pr_numbers(self) -> None:
+        texts = [
+            "Fixes #1 and closes #2\nResolved #10, also see #3 (not a close)",
+            "fix #1 again; resolves #10",
+        ]
+        self.assertEqual(bump_version.extract_closing_issue_numbers(texts), [1, 2, 10])
+
+        commits = [
+            "Merge pull request #2 from DustinS2S/issue/1-fetch-with-body",
+            "Add feature (#15)",
+            "Regular commit without PR",
+        ]
+        self.assertEqual(bump_version.extract_pr_numbers(commits), [2, 15])
+
+    def test_build_release_issue_comment_and_idempotency(self) -> None:
+        comment = bump_version.build_release_issue_comment("DustinS2S/t-mail", "0.4.1", "v0.4.1")
+        self.assertIn("https://github.com/DustinS2S/t-mail/releases/tag/v0.4.1", comment)
+        self.assertIn("brew update && brew upgrade dustins2s/tap/t-mail", comment)
+        self.assertIn("uv tool install --upgrade", comment)
+        self.assertIn("pip install --upgrade", comment)
+
+        self.assertFalse(bump_version.has_release_comment([{"body": "Linked PR #2"}], "v0.4.1"))
+        self.assertTrue(bump_version.has_release_comment([{"body": comment}], "v0.4.1"))
+        self.assertFalse(bump_version.has_release_comment([{"body": comment}], "v0.4.2"))
+
 
 if __name__ == "__main__":
     unittest.main()

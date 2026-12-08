@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import subprocess
 import sys
 from pathlib import Path
-from typing import Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 _SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
 _BREAKING_PREFIX_RE = re.compile(r"(?m)^[a-z]+(\([^)]+\))?!:")
@@ -19,6 +20,9 @@ _FORMULA_URL_RE = re.compile(
 )
 _FORMULA_SHA_RE = re.compile(r'(?m)^(\s*sha256\s+")[0-9a-fA-F]*(")')
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_CLOSING_ISSUE_RE = re.compile(r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)\b")
+_MERGE_PR_RE = re.compile(r"Merge pull request #(\d+)")
+_SQUASH_PR_RE = re.compile(r"\(#(\d+)\)")
 
 
 def parse_semver(version: str) -> Tuple[int, int, int]:
@@ -187,6 +191,58 @@ def update_homebrew_formula(formula_path: Path, version: str, sha256: str) -> bo
     return False
 
 
+def extract_closing_issue_numbers(texts: Sequence[str]) -> List[int]:
+    """Extract sorted unique positive issue numbers referenced by closing keywords."""
+    found: Set[int] = set()
+    for text in texts:
+        if not text:
+            continue
+        for match in _CLOSING_ISSUE_RE.finditer(text):
+            num = int(match.group(1))
+            if num > 0:
+                found.add(num)
+    return sorted(found)
+
+
+def extract_pr_numbers(commit_messages: Sequence[str]) -> List[int]:
+    """Extract sorted unique positive PR numbers from merge or squash commit messages."""
+    found: Set[int] = set()
+    for msg in commit_messages:
+        if not msg:
+            continue
+        for pattern in (_MERGE_PR_RE, _SQUASH_PR_RE):
+            for match in pattern.finditer(msg):
+                num = int(match.group(1))
+                if num > 0:
+                    found.add(num)
+    return sorted(found)
+
+
+def build_release_issue_comment(repo: str, version: str, tag: str) -> str:
+    """Build the markdown comment notifying a closed issue of its release & upgrade paths."""
+    norm_tag = tag if tag.startswith("v") else f"v{tag}"
+    norm_ver = version.lstrip("v")
+    return (
+        f"Released in **[t-mail {norm_tag}](https://github.com/{repo}/releases/tag/{norm_tag})** "
+        f"(`v{norm_ver}`)! \U0001f389\n\n"
+        "You can upgrade now:\n"
+        "- **Homebrew (macOS / Linux):** `brew update && brew upgrade dustins2s/tap/t-mail`\n"
+        "- **uv:** `uv tool install --upgrade git+https://github.com/DustinS2S/t-mail.git`\n"
+        "- **pip / Termux:** `pip install --upgrade git+https://github.com/DustinS2S/t-mail.git`"
+    )
+
+
+def has_release_comment(comments: Sequence[Dict[str, object]], tag: str) -> bool:
+    """Return True if any issue comment already links the given release tag."""
+    norm_tag = tag if tag.startswith("v") else f"v{tag}"
+    marker = f"releases/tag/{norm_tag}"
+    for comment in comments:
+        body = str(comment.get("body", "") or "")
+        if marker in body:
+            return True
+    return False
+
+
 def _git_output(args: Sequence[str]) -> str:
     res = subprocess.run(["git", *args], check=True, capture_output=True, text=True)
     return res.stdout
@@ -197,14 +253,25 @@ def _collect_tags() -> Sequence[str]:
     return [line.strip() for line in out.splitlines() if line.strip()]
 
 
-def _collect_commit_messages(last_tag: Optional[str]) -> Sequence[str]:
-    rev_range = f"{last_tag}..HEAD" if last_tag else "HEAD"
+def _collect_commit_messages(last_tag: Optional[str], end_ref: str = "HEAD") -> Sequence[str]:
+    rev_range = f"{last_tag}..{end_ref}" if last_tag else end_ref
     args = ["log", rev_range, "--format=%s%n%b%x1e"]
     if not last_tag:
         args.insert(1, "-n")
         args.insert(2, "20")
     out = _git_output(args)
     return [entry.strip() for entry in out.split("\x1e") if entry.strip()]
+
+
+def _gh_json(args: Sequence[str]) -> Optional[Dict[str, object]]:
+    res = subprocess.run(["gh", *args], capture_output=True, text=True)
+    if res.returncode != 0 or not res.stdout.strip():
+        return None
+    try:
+        data = json.loads(res.stdout)
+        return data if isinstance(data, dict) else None
+    except json.JSONDecodeError:
+        return None
 
 
 def _cmd_bump(args: argparse.Namespace) -> int:
@@ -236,6 +303,7 @@ def _cmd_bump(args: argparse.Namespace) -> int:
         with out_path.open("a", encoding="utf-8", newline="\n") as fh:
             fh.write(f"version={next_version}\n")
             fh.write(f"tag={tag}\n")
+            fh.write(f"prev_tag={last_tag or ''}\n")
             fh.write(f"changed={'true' if changed else 'false'}\n")
     return 0
 
@@ -243,6 +311,73 @@ def _cmd_bump(args: argparse.Namespace) -> int:
 def _cmd_formula(args: argparse.Namespace) -> int:
     changed = update_homebrew_formula(Path(args.path), args.version, args.sha256)
     print(f"Updated formula {args.path} for v{args.version.lstrip('v')} (changed={changed}).")
+    return 0
+
+
+def _cmd_notify_issues(args: argparse.Namespace) -> int:
+    prev_tag = args.prev_tag.strip() or None
+    commits = _collect_commit_messages(prev_tag, end_ref=args.tag)
+    issue_numbers: Set[int] = set(extract_closing_issue_numbers(commits))
+
+    for pr_num in extract_pr_numbers(commits):
+        pr_data = _gh_json(
+            [
+                "pr",
+                "view",
+                str(pr_num),
+                "--repo",
+                args.repo,
+                "--json",
+                "body,closingIssuesReferences",
+            ]
+        )
+        if not pr_data:
+            continue
+        refs = pr_data.get("closingIssuesReferences")
+        if isinstance(refs, list):
+            for item in refs:
+                if isinstance(item, dict) and isinstance(item.get("number"), int) and item["number"] > 0:
+                    issue_numbers.add(item["number"])
+        body = str(pr_data.get("body", "") or "")
+        issue_numbers.update(extract_closing_issue_numbers([body]))
+
+    if not issue_numbers:
+        print(f"No closing issues found between {prev_tag or 'start'} and {args.tag}.")
+        return 0
+
+    comment_body = build_release_issue_comment(args.repo, args.version, args.tag)
+    for num in sorted(issue_numbers):
+        issue_data = _gh_json(
+            [
+                "issue",
+                "view",
+                str(num),
+                "--repo",
+                args.repo,
+                "--json",
+                "state,comments",
+            ]
+        )
+        if not issue_data:
+            print(f"Skipping #{num}: could not inspect issue.")
+            continue
+        state = str(issue_data.get("state", "")).upper()
+        if state != "CLOSED":
+            print(f"Skipping #{num}: issue state is {state} (not CLOSED).")
+            continue
+        comments = issue_data.get("comments")
+        if isinstance(comments, list) and has_release_comment(comments, args.tag):
+            print(f"Skipping #{num}: already has release comment for {args.tag}.")
+            continue
+        if args.dry_run:
+            print(f"[dry-run] Would comment on #{num} for {args.tag}:\n{comment_body}")
+            continue
+        subprocess.run(
+            ["gh", "issue", "comment", str(num), "--repo", args.repo, "--body", comment_body],
+            check=True,
+        )
+        print(f"Commented on closed issue #{num} for {args.tag}.")
+
     return 0
 
 
@@ -267,6 +402,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_formula.add_argument("--version", required=True, help="Release version (e.g. 0.4.1)")
     p_formula.add_argument("--sha256", required=True, help="64-hex SHA256 of release tarball")
     p_formula.set_defaults(func=_cmd_formula)
+
+    p_notify = sub.add_parser("notify-issues", help="Comment release upgrade instructions on closed issues")
+    p_notify.add_argument("--repo", required=True, help="GitHub repository (owner/name)")
+    p_notify.add_argument("--version", required=True, help="Release version (e.g. 0.4.1)")
+    p_notify.add_argument("--tag", required=True, help="Release tag (e.g. v0.4.1)")
+    p_notify.add_argument("--prev-tag", default="", help="Previous release tag (optional)")
+    p_notify.add_argument("--dry-run", action="store_true", help="Print actions without posting comments")
+    p_notify.set_defaults(func=_cmd_notify_issues)
 
     return parser
 

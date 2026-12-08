@@ -28,6 +28,7 @@ jobs:
     if: >-
       github.event_name == 'workflow_dispatch' ||
       (!startsWith(github.event.head_commit.message, 'chore(release):') &&
+      !contains(github.event.head_commit.message, '[skip release]') &&
       github.actor != 'github-actions[bot]')
     runs-on: ubuntu-latest
     steps:
@@ -50,6 +51,7 @@ jobs:
     outputs:
       version: ${{ steps.bump.outputs.version }}
       tag: ${{ steps.bump.outputs.tag }}
+      prev_tag: ${{ steps.bump.outputs.prev_tag }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -151,3 +153,31 @@ jobs:
           git add Formula/t-mail.rb
           git commit -m "t-mail ${VERSION}"
           git push origin main
+
+  notify-issues:
+    needs: [release, update-homebrew]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: read
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      VERSION: ${{ needs.release.outputs.version }}
+      TAG: ${{ needs.release.outputs.tag }}
+      PREV_TAG: ${{ needs.release.outputs.prev_tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ needs.release.outputs.tag }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Comment release info on closed issues
+        run: |
+          python .github/scripts/bump_version.py notify-issues \
+            --repo "${{ github.repository }}" \
+            --version "$VERSION" \
+            --tag "$TAG" \
+            --prev-tag "$PREV_TAG"
