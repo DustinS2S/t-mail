@@ -8,7 +8,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
-from tmail.config import ensure_private_file, get_config_dir
+from tmail.config import get_config_dir
+from tmail.secrets_store import write_private_text
 
 VAR_PATTERN = re.compile(r"\{\{\s*([a-zA-Z_][a-zA-Z0-9_-]*)\s*\}\}")
 
@@ -84,9 +85,7 @@ class TemplateStore:
             return {}
 
     def _save(self, data: Dict[str, Dict[str, str]]) -> None:
-        self.config_dir.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-        ensure_private_file(self.path)
+        write_private_text(self.path, json.dumps(data, indent=2) + "\n")
 
     def add(self, name: str, subject: str, body: str, content_type: str = "plain") -> MailTemplate:
         key = name.strip().lower()

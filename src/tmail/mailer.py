@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import glob
+import html
 import io
 import mimetypes
 import smtplib
@@ -210,7 +211,11 @@ def build_message(
         if inline_paths:
             # Upgrade to multipart HTML so inline CID images render cleanly
             msg.set_content(full_body)
-            img_tags = "\n".join(f'<p><img src="cid:{p.name}" alt="{p.name}"></p>' for p in inline_paths)
+            img_tags = "\n".join(
+                f'<p><img src="cid:{html.escape(p.name, quote=True)}" '
+                f'alt="{html.escape(p.name, quote=True)}"></p>'
+                for p in inline_paths
+            )
             msg.add_alternative(f"{markdown_to_html(full_body)}\n{img_tags}", subtype="html")
             html_part = msg.get_body(preferencelist=("html",))
         else:

@@ -16,3 +16,11 @@ htmlcov/
 *.local.json
 .DS_Store
 Thumbs.db
+config.json
+secrets.vault.json
+secrets.dpapi.json
+contacts.json
+templates.json
+last_fetch.json
+history.jsonl
+drafts/

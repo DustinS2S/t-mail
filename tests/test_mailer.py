@@ -24,16 +24,16 @@ class TestMailer(unittest.TestCase):
         att.write_text("hello attachment", encoding="utf-8")
 
         msg, infos = build_message(
-            from_addr="Dustin <me@example.com>",
+            from_addr="Alex <me@example.com>",
             to=["alice@example.com"],
             cc=["bob@example.com"],
             subject="Quarterly Report",
             body="See attached.",
-            signature="Best,\nDustin",
+            signature="Best,\nAlex",
             attachments=[str(att)],
         )
 
-        self.assertEqual(msg["From"], "Dustin <me@example.com>")
+        self.assertEqual(msg["From"], "Alex <me@example.com>")
         self.assertEqual(msg["To"], "alice@example.com")
         self.assertEqual(msg["Cc"], "bob@example.com")
         self.assertIsNone(msg["Bcc"])
@@ -43,7 +43,7 @@ class TestMailer(unittest.TestCase):
         attachments = list(msg.iter_attachments())
         self.assertEqual(len(attachments), 1)
         self.assertEqual(attachments[0].get_filename(), "report.txt")
-        self.assertIn("-- \nBest,\nDustin", msg.get_body(preferencelist=("plain",)).get_content())
+        self.assertIn("-- \nBest,\nAlex", msg.get_body(preferencelist=("plain",)).get_content())
 
     def test_build_markdown_multipart_message(self) -> None:
         msg, _ = build_message(

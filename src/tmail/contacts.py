@@ -8,7 +8,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence
 
-from tmail.config import ensure_private_file, get_config_dir
+from tmail.config import get_config_dir
+from tmail.secrets_store import write_private_text
 
 EMAIL_RE = re.compile(r"^[^@\s<>]+@[^@\s<>]+\.[^@\s<>]+$")
 
@@ -65,9 +66,7 @@ class ContactStore:
             return {}
 
     def _save(self, data: Dict[str, Dict[str, object]]) -> None:
-        self.config_dir.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-        ensure_private_file(self.path)
+        write_private_text(self.path, json.dumps(data, indent=2) + "\n")
 
     def add(self, alias: str, emails: Sequence[str], name: str = "") -> Contact:
         key = alias.strip().lower()

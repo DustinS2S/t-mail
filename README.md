@@ -352,7 +352,7 @@ tmail send -t alice --template invoice \
 ### Signatures, Drafts, Multi-Account & History
 ```bash
 # Default or per-account signatures (skip once with --no-signature)
-tmail signature set --text "Best, Dustin"
+tmail signature set --text "Best, Alex"
 tmail signature set --account work -f ./work-sig.txt
 
 # Save drafts locally and send them later

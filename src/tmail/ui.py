@@ -3,8 +3,29 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 from typing import Iterable, Sequence
+
+_OSC_ESCAPE_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_CSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_OTHER_ESC_RE = re.compile(r"\x1b[@-Z\\-_]")
+_CTRL_WITH_NL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+_CTRL_NO_NL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def sanitize_terminal_text(text: str, *, allow_newlines: bool = False) -> str:
+    """Strip ANSI escape sequences and control characters from untrusted text."""
+    if not text:
+        return ""
+    cleaned = _OSC_ESCAPE_RE.sub("", text)
+    cleaned = _CSI_ESCAPE_RE.sub("", cleaned)
+    cleaned = _OTHER_ESC_RE.sub("", cleaned)
+    if allow_newlines:
+        cleaned = cleaned.replace("\r\n", "\n").replace("\r", "\n")
+        return _CTRL_WITH_NL_RE.sub("", cleaned)
+    cleaned = cleaned.replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    return _CTRL_NO_NL_RE.sub("", cleaned)
 
 _WINDOWS_VT_ENABLED: bool | None = None
 

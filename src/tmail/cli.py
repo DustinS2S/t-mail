@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import getpass
 import json
+import os
 import sys
 from email.utils import getaddresses
 from pathlib import Path
@@ -70,7 +71,7 @@ from tmail.secrets_store import (
 )
 from tmail.templates import TemplateStore, parse_var_pairs
 from tmail.tui import launch_tui
-from tmail.ui import bold, cyan, dim, err, format_size, format_table, info, ok, warn
+from tmail.ui import bold, cyan, dim, err, format_size, format_table, info, ok, sanitize_terminal_text, warn
 
 
 def _read_piped_stdin() -> Optional[str]:
@@ -546,7 +547,7 @@ def cmd_fetch(args: argparse.Namespace) -> int:
             info("No folders returned by IMAP server.")
             return 0
         for name in folders:
-            print(name)
+            print(sanitize_terminal_text(name))
         return 0
 
     emails = fetch_emails(
@@ -575,26 +576,27 @@ def cmd_fetch(args: argparse.Namespace) -> int:
         return 0
 
     if args.with_body:
-        print(bold(f"{account.email} — {args.folder} (showing {len(emails)})"))
+        print(bold(f"{account.email} — {sanitize_terminal_text(args.folder)} (showing {len(emails)})"))
         for idx, e in enumerate(emails, start=1):
             flag = ("U" if not e.seen else " ") + ("*" if e.flagged else " ")
             flag_str = flag.strip() or "-"
             print(bold(f"─── #{idx} (UID {e.uid}, {flag_str}) ───────────────────────────"))
-            print(f"{cyan('From:')}     {e.sender}")
+            print(f"{cyan('From:')}     {sanitize_terminal_text(e.sender)}")
             if e.to:
-                print(f"{cyan('To:')}       {e.to}")
+                print(f"{cyan('To:')}       {sanitize_terminal_text(e.to)}")
             if e.cc:
-                print(f"{cyan('Cc:')}       {e.cc}")
-            print(f"{cyan('Date:')}     {e.date or '-'}")
-            print(f"{cyan('Subject:')}  {e.subject}")
+                print(f"{cyan('Cc:')}       {sanitize_terminal_text(e.cc)}")
+            print(f"{cyan('Date:')}     {sanitize_terminal_text(e.date) or '-'}")
+            print(f"{cyan('Subject:')}  {sanitize_terminal_text(e.subject)}")
             if e.attachments:
                 att_str = ", ".join(
-                    f"{att['filename']} ({format_size(int(att.get('size', 0)))})"
+                    f"{sanitize_terminal_text(str(att['filename']))} ({format_size(int(att.get('size', 0)))})"
                     for att in e.attachments
                 )
                 print(f"{cyan('Attach:')}   {att_str}")
             print(dim("─────────────────────────────────────────────────"))
-            print(e.body_text if e.body_text else dim("(empty body)"))
+            safe_body = sanitize_terminal_text(e.body_text or "", allow_newlines=True)
+            print(safe_body if safe_body else dim("(empty body)"))
             print()
         print(dim("Quick actions: tmail read 1  |  tmail reply 1  |  tmail forward 1 -t ...  |  tmail archive 1"))
         return 0
@@ -607,13 +609,14 @@ def cmd_fetch(args: argparse.Namespace) -> int:
             str(idx),
             e.uid,
             flag.strip() or "-",
-            e.date or "-",
-            _truncate(e.sender, 28),
-            _truncate(e.subject, 44),
+            sanitize_terminal_text(e.date) or "-",
+            _truncate(sanitize_terminal_text(e.sender), 28),
+            _truncate(sanitize_terminal_text(e.subject), 44),
             format_size(e.size) if e.size else "-",
         ]
         if include_preview:
-            row.append(_truncate(e.preview or "", 48) if e.preview else "-")
+            safe_prev = sanitize_terminal_text(e.preview or "")
+            row.append(_truncate(safe_prev, 48) if safe_prev else "-")
         rows.append(row)
 
     headers = ["#", "UID", "FL", "DATE", "FROM", "SUBJECT", "SIZE"]
@@ -647,18 +650,20 @@ def cmd_read(args: argparse.Namespace) -> int:
         print(json.dumps(msg.to_dict(), indent=2))
     else:
         print(bold("─── Email ───────────────────────────────────────"))
-        print(f"{cyan('UID:')}      {msg.uid} ({folder})")
-        print(f"{cyan('From:')}     {msg.sender}")
+        print(f"{cyan('UID:')}      {msg.uid} ({sanitize_terminal_text(folder)})")
+        print(f"{cyan('From:')}     {sanitize_terminal_text(msg.sender)}")
         if msg.to:
-            print(f"{cyan('To:')}       {msg.to}")
+            print(f"{cyan('To:')}       {sanitize_terminal_text(msg.to)}")
         if msg.cc:
-            print(f"{cyan('Cc:')}       {msg.cc}")
-        print(f"{cyan('Date:')}     {msg.date}")
-        print(f"{cyan('Subject:')}  {msg.subject}")
+            print(f"{cyan('Cc:')}       {sanitize_terminal_text(msg.cc)}")
+        print(f"{cyan('Date:')}     {sanitize_terminal_text(msg.date)}")
+        print(f"{cyan('Subject:')}  {sanitize_terminal_text(msg.subject)}")
         if msg.attachments:
-            print(f"{cyan('Attach:')}   {', '.join(msg.attachments)}")
+            safe_atts = ", ".join(sanitize_terminal_text(a) for a in msg.attachments)
+            print(f"{cyan('Attach:')}   {safe_atts}")
         print(dim("─────────────────────────────────────────────────"))
-        print(msg.body_text if msg.body_text else dim("(empty body)"))
+        safe_body = sanitize_terminal_text(msg.body_text, allow_newlines=True)
+        print(safe_body if safe_body else dim("(empty body)"))
         print(bold("─────────────────────────────────────────────────"))
 
     if args.save_attachments is not None:
@@ -931,10 +936,20 @@ def cmd_oauth(args: argparse.Namespace) -> int:
         if not provider:
             host = acct.smtp_host.lower()
             provider = "gmail" if "gmail" in host else ("outlook" if "office365" in host or "outlook" in host else "custom")
+        client_secret = args.client_secret or ""
+        if client_secret:
+            warn(
+                "Passing --client-secret on the command line exposes it to shell history and process lists; "
+                "prefer --prompt-client-secret or TMAIL_OAUTH_CLIENT_SECRET."
+            )
+        elif os.environ.get("TMAIL_OAUTH_CLIENT_SECRET"):
+            client_secret = os.environ["TMAIL_OAUTH_CLIENT_SECRET"]
+        elif getattr(args, "prompt_client_secret", False):
+            client_secret = getpass.getpass("OAuth2 Client Secret (hidden): ")
         bundle = run_oauth_login(
             provider=provider,
             client_id=args.client_id,
-            client_secret=args.client_secret or "",
+            client_secret=client_secret,
             auth_url=args.auth_url or "",
             token_url=args.token_url or "",
             scope=args.scope or "",
@@ -1786,7 +1801,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_oa_login.add_argument("--account", help="Account profile name (default if omitted)")
     p_oa_login.add_argument("--provider", choices=[*OAUTH_PRESETS.keys(), "custom"], help="OAuth provider preset")
     p_oa_login.add_argument("--client-id", required=True, help="OAuth2 Client ID")
-    p_oa_login.add_argument("--client-secret", help="OAuth2 Client Secret (if required by provider)")
+    p_oa_login.add_argument("--client-secret", help="OAuth2 Client Secret (prefer --prompt-client-secret or TMAIL_OAUTH_CLIENT_SECRET)")
+    p_oa_login.add_argument("--prompt-client-secret", action="store_true", help="Prompt securely for OAuth2 Client Secret (avoids shell history)")
     p_oa_login.add_argument("--auth-url", help="Custom OAuth2 authorization URL")
     p_oa_login.add_argument("--token-url", help="Custom OAuth2 token URL")
     p_oa_login.add_argument("--scope", help="Custom OAuth2 space-separated scopes")

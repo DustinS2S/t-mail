@@ -24,8 +24,9 @@ from pathlib import Path
 from typing import Dict, Optional
 
 SERVICE_NAME = "t-mail"
-VAULT_VERSION = 1
+VAULT_VERSION = 2
 PBKDF2_ITERATIONS = 600_000
+MAX_PBKDF2_ITERATIONS = 10_000_000
 
 
 class SecretStoreError(Exception):
@@ -47,6 +48,27 @@ def _ensure_private_file(path: Path) -> None:
             os.chmod(path, 0o600)
         except OSError:
             pass
+
+
+def write_private_text(path: Path, text: str) -> None:
+    """Atomically write UTF-8 text to a file created with 0o600 permissions (no TOCTOU window)."""
+    _ensure_private_dir(path.parent)
+    tmp_path = path.parent / f".{path.name}.{secrets.token_hex(6)}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    try:
+        fd = os.open(str(tmp_path), flags, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+        _ensure_private_file(tmp_path)
+        os.replace(tmp_path, path)
+        _ensure_private_file(path)
+    except BaseException:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def detect_os_keyring_backend() -> Optional[str]:
@@ -171,7 +193,7 @@ def _dpapi_store(account_key: str, secret: str, config_dir: Path) -> None:
     entropy = f"{SERVICE_NAME}-dpapi-v1:{account_key}".encode("utf-8")
     protected = _dpapi_protect(secret.encode("utf-8"), entropy)
     data[account_key] = base64.b64encode(protected).decode("ascii")
-    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    write_private_text(path, json.dumps(data, indent=2) + "\n")
 
 
 def _dpapi_get(account_key: str, config_dir: Path) -> Optional[str]:
@@ -202,7 +224,7 @@ def _dpapi_delete(account_key: str, config_dir: Path) -> bool:
         return False
     del data[account_key]
     if data:
-        path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        write_private_text(path, json.dumps(data, indent=2) + "\n")
     else:
         path.unlink()
     return True
@@ -217,8 +239,10 @@ def _escape_security_arg(val: str) -> str:
 
 
 def _macos_keychain_store(account_key: str, secret: str) -> None:
-    if "\n" in secret or "\r" in secret:
-        raise SecretStoreError("Password cannot contain newline characters.")
+    if any(ch in account_key for ch in ("\n", "\r", "\x00")):
+        raise SecretStoreError("Account key cannot contain newline or null characters.")
+    if any(ch in secret for ch in ("\n", "\r", "\x00")):
+        raise SecretStoreError("Password cannot contain newline or null characters.")
     cmd_line = (
         f'add-generic-password -U '
         f'-a "{_escape_security_arg(account_key)}" '
@@ -354,7 +378,7 @@ def delete_keyring_secret(account_key: str, config_dir: Path) -> bool:
 # PBKDF2-HMAC-SHA256 (600,000 iters) + HMAC-SHA256-CTR + Encrypt-then-MAC
 # ---------------------------------------------------------------------------
 
-def _derive_keys(passphrase: str, salt: bytes, iterations: int) -> tuple[bytes, bytes]:
+def _derive_keys_v1(passphrase: str, salt: bytes, iterations: int) -> tuple[bytes, bytes]:
     master = hashlib.pbkdf2_hmac(
         "sha256",
         passphrase.encode("utf-8"),
@@ -363,6 +387,20 @@ def _derive_keys(passphrase: str, salt: bytes, iterations: int) -> tuple[bytes, 
         dklen=64,
     )
     return master[:32], master[32:]
+
+
+def _derive_keys_v2(passphrase: str, salt: bytes, iterations: int) -> tuple[bytes, bytes]:
+    """Derive a single 32-byte PBKDF2 master key, then domain-separate enc and mac keys via HMAC."""
+    master = hashlib.pbkdf2_hmac(
+        "sha256",
+        passphrase.encode("utf-8"),
+        salt,
+        iterations,
+        dklen=32,
+    )
+    enc_key = hmac.new(master, b"tmail-vault-v2-enc", hashlib.sha256).digest()
+    mac_key = hmac.new(master, b"tmail-vault-v2-mac", hashlib.sha256).digest()
+    return enc_key, mac_key
 
 
 def _hmac_ctr_keystream(enc_key: bytes, nonce: bytes, length: int) -> bytes:
@@ -385,9 +423,11 @@ def encrypt_vault_value(
     """Encrypt plaintext using PBKDF2-HMAC-SHA256 + HMAC-SHA256-CTR + Encrypt-then-MAC."""
     if not passphrase:
         raise SecretStoreError("Vault passphrase cannot be empty.")
+    if not (1 <= iterations <= MAX_PBKDF2_ITERATIONS):
+        raise SecretStoreError("Invalid vault PBKDF2 iteration count.")
     salt = secrets.token_bytes(16)
     nonce = secrets.token_bytes(16)
-    enc_key, mac_key = _derive_keys(passphrase, salt, iterations)
+    enc_key, mac_key = _derive_keys_v2(passphrase, salt, iterations)
 
     pt_bytes = plaintext.encode("utf-8")
     ks = _hmac_ctr_keystream(enc_key, nonce, len(pt_bytes))
@@ -409,7 +449,7 @@ def encrypt_vault_value(
 
 
 def decrypt_vault_value(entry: Dict[str, object], passphrase: str, *, aad: str) -> str:
-    """Verify HMAC tag (Encrypt-then-MAC) and decrypt a vault entry."""
+    """Verify HMAC tag (Encrypt-then-MAC) and decrypt a v1 or v2 vault entry."""
     if not passphrase:
         raise SecretStoreError("Vault passphrase is required to unlock credentials.")
     try:
@@ -422,10 +462,15 @@ def decrypt_vault_value(entry: Dict[str, object], passphrase: str, *, aad: str) 
     except (KeyError, ValueError, TypeError) as exc:
         raise SecretStoreError("Corrupted encrypted vault entry.") from exc
 
-    if version != VAULT_VERSION:
+    if version not in (1, VAULT_VERSION):
         raise SecretStoreError(f"Unsupported vault version: {version}")
+    if not (1 <= iterations <= MAX_PBKDF2_ITERATIONS):
+        raise SecretStoreError("Invalid vault PBKDF2 iteration count.")
+    if len(salt) < 8 or len(nonce) < 8:
+        raise SecretStoreError("Corrupted encrypted vault entry.")
 
-    enc_key, mac_key = _derive_keys(passphrase, salt, iterations)
+    derive_fn = _derive_keys_v1 if version == 1 else _derive_keys_v2
+    enc_key, mac_key = derive_fn(passphrase, salt, iterations)
     aad_bytes = f"tmail-vault-v{version}|{aad}".encode("utf-8")
     mac_input = aad_bytes + iterations.to_bytes(4, "big") + salt + nonce + ct_bytes
     expected_tag = hmac.new(mac_key, mac_input, hashlib.sha256).digest()
@@ -468,8 +513,7 @@ def store_vault_secret(
         aad=account_key,
         iterations=iterations,
     )
-    path.write_text(json.dumps(vault, indent=2) + "\n", encoding="utf-8")
-    _ensure_private_file(path)
+    write_private_text(path, json.dumps(vault, indent=2) + "\n")
     return path
 
 
@@ -516,8 +560,7 @@ def delete_vault_secret(account_key: str, config_dir: Path) -> bool:
         return False
     del vault[account_key]
     if vault:
-        path.write_text(json.dumps(vault, indent=2) + "\n", encoding="utf-8")
-        _ensure_private_file(path)
+        write_private_text(path, json.dumps(vault, indent=2) + "\n")
     else:
         path.unlink()
     return True

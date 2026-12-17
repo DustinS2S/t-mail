@@ -24,7 +24,7 @@ from tmail.fetcher import (
     save_fetch_cache,
 )
 from tmail.mailer import MailError, build_message, send_email
-from tmail.ui import bold, cyan, dim, err, format_size, format_table, info, ok
+from tmail.ui import bold, cyan, dim, err, format_size, format_table, info, ok, sanitize_terminal_text
 
 
 def _truncate(text: str, width: int) -> str:
@@ -102,8 +102,9 @@ def _run_curses_tui(account: AccountConfig, folder: str, count: int, cfg_store: 
                     flag = "*" if not item.seen else " "
                     star = "!" if item.flagged else " "
                     line = (
-                        f"{abs_idx + 1:>2} {flag}{star} {item.date:<16} "
-                        f"{_truncate(item.sender, 24):<24}  {item.subject}"
+                        f"{abs_idx + 1:>2} {flag}{star} {sanitize_terminal_text(item.date):<16} "
+                        f"{_truncate(sanitize_terminal_text(item.sender), 24):<24}  "
+                        f"{sanitize_terminal_text(item.subject)}"
                     )
                     attr = curses.A_REVERSE if abs_idx == idx else (curses.A_BOLD if not item.seen else curses.A_NORMAL)
                     stdscr.addnstr(1 + row_offset, 0, line.ljust(max(1, width - 1)), width - 1, attr)
@@ -138,15 +139,17 @@ def _run_curses_tui(account: AccountConfig, folder: str, count: int, cfg_store: 
                     continue
 
                 lines = [
-                    f"From:    {full.sender}",
-                    f"To:      {full.to}",
-                    f"Date:    {full.date}",
-                    f"Subject: {full.subject}",
+                    f"From:    {sanitize_terminal_text(full.sender)}",
+                    f"To:      {sanitize_terminal_text(full.to)}",
+                    f"Date:    {sanitize_terminal_text(full.date)}",
+                    f"Subject: {sanitize_terminal_text(full.subject)}",
                 ]
                 if full.attachments:
-                    lines.append(f"Attach:  {', '.join(full.attachments)}")
+                    safe_atts = ", ".join(sanitize_terminal_text(a) for a in full.attachments)
+                    lines.append(f"Attach:  {safe_atts}")
                 lines.append("-" * max(10, width - 2))
-                lines.extend(full.body_text.splitlines() or ["(empty body)"])
+                safe_body = sanitize_terminal_text(full.body_text, allow_newlines=True)
+                lines.extend(safe_body.splitlines() or ["(empty body)"])
 
                 scroll = 0
                 while True:
@@ -238,9 +241,9 @@ def _run_fallback_tui(account: AccountConfig, folder: str, count: int, cfg_store
                     str(i),
                     e.uid,
                     "U" if not e.seen else " ",
-                    e.date or "-",
-                    _truncate(e.sender, 26),
-                    _truncate(e.subject, 42),
+                    sanitize_terminal_text(e.date) or "-",
+                    _truncate(sanitize_terminal_text(e.sender), 26),
+                    _truncate(sanitize_terminal_text(e.subject), 42),
                     format_size(e.size) if e.size else "-",
                 ]
                 for i, e in enumerate(emails, start=1)
@@ -280,12 +283,16 @@ def _run_fallback_tui(account: AccountConfig, folder: str, count: int, cfg_store
             if item:
                 full = read_email(account, item.uid, folder=folder, mark_read=True)
                 item.seen = True
-                print(bold(f"\nSubject: {full.subject}"))
-                print(f"From: {full.sender} | Date: {full.date}")
+                print(bold(f"\nSubject: {sanitize_terminal_text(full.subject)}"))
+                print(
+                    f"From: {sanitize_terminal_text(full.sender)} | "
+                    f"Date: {sanitize_terminal_text(full.date)}"
+                )
                 if full.attachments:
-                    print(f"Attachments: {', '.join(full.attachments)}")
+                    safe_atts = ", ".join(sanitize_terminal_text(a) for a in full.attachments)
+                    print(f"Attachments: {safe_atts}")
                 print(dim("-" * 50))
-                print(full.body_text or "(empty body)")
+                print(sanitize_terminal_text(full.body_text, allow_newlines=True) or "(empty body)")
                 print(dim("-" * 50))
         elif cmd == "r" and len(parts) >= 2:
             item = _pick(parts[1])

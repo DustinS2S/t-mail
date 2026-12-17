@@ -19,6 +19,7 @@ from tmail.secrets_store import (
     get_keyring_secret,
     get_vault_secret,
     purge_all_stored_secrets,
+    write_private_text,
 )
 
 
@@ -312,8 +313,7 @@ def save_env_var(key: str, value: str, config_dir: Optional[Path] = None) -> Pat
     for k in sorted(existing.keys()):
         escaped = existing[k].replace("\\", "\\\\").replace('"', '\\"')
         lines.append(f'{k}="{escaped}"')
-    env_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    ensure_private_file(env_path)
+    write_private_text(env_path, "\n".join(lines) + "\n")
     return env_path
 
 
@@ -334,8 +334,7 @@ def remove_env_var(key: str, config_dir: Optional[Path] = None) -> bool:
     for k in sorted(existing.keys()):
         escaped = existing[k].replace("\\", "\\\\").replace('"', '\\"')
         lines.append(f'{k}="{escaped}"')
-    env_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    ensure_private_file(env_path)
+    write_private_text(env_path, "\n".join(lines) + "\n")
     return True
 
 
@@ -368,8 +367,7 @@ class ConfigStore:
 
     def save_raw(self, data: Dict[str, Any]) -> None:
         self._ensure_dir()
-        self.config_file.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-        ensure_private_file(self.config_file)
+        write_private_text(self.config_file, json.dumps(data, indent=2) + "\n")
 
     def list_accounts(self) -> List[AccountConfig]:
         raw = self.load_raw()

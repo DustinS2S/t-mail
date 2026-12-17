@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from tmail.config import ensure_private_file, get_config_dir
+from tmail.config import get_config_dir
+from tmail.secrets_store import write_private_text
+
+DRAFT_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 
 
 @dataclass
@@ -43,6 +47,16 @@ class DraftStore:
     def __init__(self, config_dir: Optional[Path] = None) -> None:
         self.drafts_dir = (config_dir or get_config_dir()).expanduser() / "drafts"
 
+    def _draft_path(self, draft_id: str) -> Path:
+        cleaned = draft_id.strip()
+        if not DRAFT_ID_RE.match(cleaned):
+            raise ValueError(f"Invalid draft ID: '{draft_id}'.")
+        base = self.drafts_dir.resolve()
+        target = (base / f"{cleaned}.json").resolve()
+        if target.parent != base:
+            raise ValueError(f"Invalid draft ID: '{draft_id}'.")
+        return target
+
     def save(
         self,
         *,
@@ -59,9 +73,10 @@ class DraftStore:
         draft_id: Optional[str] = None,
     ) -> Draft:
         self.drafts_dir.mkdir(parents=True, exist_ok=True)
-        did = draft_id or uuid.uuid4().hex[:8]
+        did = uuid.uuid4().hex[:8] if draft_id is None else draft_id
+        path = self._draft_path(did)
         draft = Draft(
-            id=did,
+            id=did.strip(),
             created_at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             account=account,
             to=list(to),
@@ -74,13 +89,11 @@ class DraftStore:
             reply_to=reply_to,
             use_signature=use_signature,
         )
-        path = self.drafts_dir / f"{did}.json"
-        path.write_text(json.dumps(draft.to_dict(), indent=2) + "\n", encoding="utf-8")
-        ensure_private_file(path)
+        write_private_text(path, json.dumps(draft.to_dict(), indent=2) + "\n")
         return draft
 
     def get(self, draft_id: str) -> Optional[Draft]:
-        path = self.drafts_dir / f"{draft_id.strip()}.json"
+        path = self._draft_path(draft_id)
         if not path.is_file():
             return None
         try:
@@ -103,7 +116,7 @@ class DraftStore:
         return drafts
 
     def remove(self, draft_id: str) -> bool:
-        path = self.drafts_dir / f"{draft_id.strip()}.json"
+        path = self._draft_path(draft_id)
         if not path.is_file():
             return False
         path.unlink()

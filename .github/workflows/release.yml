@@ -62,34 +62,42 @@ jobs:
           python-version: "3.13"
       - name: Bump version
         id: bump
+        env:
+          REQUESTED_BUMP: ${{ inputs.bump || 'auto' }}
         run: |
           python .github/scripts/bump_version.py bump \
-            --requested "${{ inputs.bump || 'auto' }}" \
+            --requested "$REQUESTED_BUMP" \
             --github-output "$GITHUB_OUTPUT"
       - name: Re-verify tests and version
+        env:
+          NEXT_VERSION: ${{ steps.bump.outputs.version }}
         run: |
           python -m pip install -e .
           python -m unittest discover -s tests -v
           VERSION_OUTPUT="$(tmail --version)"
           echo "$VERSION_OUTPUT"
-          echo "$VERSION_OUTPUT" | grep -Fq "${{ steps.bump.outputs.version }}"
+          echo "$VERSION_OUTPUT" | grep -Fq "$NEXT_VERSION"
       - name: Commit bump, tag, and push
+        env:
+          BUMP_CHANGED: ${{ steps.bump.outputs.changed }}
+          NEXT_TAG: ${{ steps.bump.outputs.tag }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          if [ "${{ steps.bump.outputs.changed }}" = "true" ]; then
+          if [ "$BUMP_CHANGED" = "true" ]; then
             git add pyproject.toml src/tmail/__init__.py
-            git commit -m "chore(release): ${{ steps.bump.outputs.tag }} [skip ci]"
+            git commit -m "chore(release): ${NEXT_TAG} [skip ci]"
             git push origin HEAD:main
           fi
-          git tag -a "${{ steps.bump.outputs.tag }}" -m "Release ${{ steps.bump.outputs.tag }}"
-          git push origin "${{ steps.bump.outputs.tag }}"
+          git tag -a "$NEXT_TAG" -m "Release ${NEXT_TAG}"
+          git push origin "$NEXT_TAG"
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NEXT_TAG: ${{ steps.bump.outputs.tag }}
         run: |
-          gh release create "${{ steps.bump.outputs.tag }}" \
-            --title "t-mail ${{ steps.bump.outputs.tag }}" \
+          gh release create "$NEXT_TAG" \
+            --title "t-mail ${NEXT_TAG}" \
             --generate-notes
 
   update-homebrew:
@@ -98,9 +106,10 @@ jobs:
     env:
       VERSION: ${{ needs.release.outputs.version }}
       TAG: ${{ needs.release.outputs.tag }}
-      HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
     steps:
       - name: Check HOMEBREW_TAP_TOKEN
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
         run: |
           if [ -z "$HOMEBREW_TAP_TOKEN" ]; then
             echo "::error::Missing HOMEBREW_TAP_TOKEN secret. Add a fine-grained PAT with Contents (Read and write) permission on DustinS2S/homebrew-tap as repository secret HOMEBREW_TAP_TOKEN in DustinS2S/t-mail, then re-run this job."
@@ -110,6 +119,7 @@ jobs:
         with:
           ref: ${{ needs.release.outputs.tag }}
           path: t-mail
+          persist-credentials: false
       - uses: actions/checkout@v4
         with:
           repository: DustinS2S/homebrew-tap
@@ -175,9 +185,11 @@ jobs:
         with:
           python-version: "3.13"
       - name: Comment release info on closed issues
+        env:
+          TARGET_REPO: ${{ github.repository }}
         run: |
           python .github/scripts/bump_version.py notify-issues \
-            --repo "${{ github.repository }}" \
+            --repo "$TARGET_REPO" \
             --version "$VERSION" \
             --tag "$TAG" \
             --prev-tag "$PREV_TAG"

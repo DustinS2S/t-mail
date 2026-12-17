@@ -231,7 +231,7 @@ Usage:
 """,
     "signature": """\
 Examples:
-  tmail signature set --text "Best, Dustin"
+  tmail signature set --text "Best, Alex"
   tmail signature set --account work -f ./work-sig.txt
   tmail signature set --edit           Edit signature in $EDITOR
   tmail signature show                 Show default signature

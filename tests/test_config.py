@@ -36,14 +36,14 @@ class TestConfigStore(unittest.TestCase):
             smtp_host="smtp.work.example",
             smtp_port=465,
             security="ssl",
-            display_name="Dustin",
+            display_name="Alex",
         )
         self.store.save_account(acct)
 
         loaded = self.store.get_account()
         self.assertEqual(loaded.name, "work")
         self.assertEqual(loaded.email, "me@work.example")
-        self.assertEqual(loaded.formatted_from(), "Dustin <me@work.example>")
+        self.assertEqual(loaded.formatted_from(), "Alex <me@work.example>")
         self.assertEqual(self.store.get_default_account_name(), "work")
 
     def test_multiple_accounts_switch_and_remove(self) -> None:

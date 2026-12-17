@@ -18,10 +18,21 @@ from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
-from tmail.config import AccountConfig, ensure_private_file, get_config_dir, resolve_password
+from tmail.config import AccountConfig, get_config_dir, resolve_password
 from tmail.mailer import create_ssl_context
 from tmail.markdown_lite import html_to_plain
 from tmail.oauth import OAuthError, build_xoauth2_string, get_valid_access_token
+from tmail.secrets_store import write_private_text
+from tmail.ui import sanitize_terminal_text
+
+_WINDOWS_RESERVED_NAMES = {
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
 
 
 class FetchError(Exception):
@@ -120,8 +131,15 @@ class FetchedEmail:
         dest.mkdir(parents=True, exist_ok=True)
         saved: List[Path] = []
         for idx, (filename, data) in enumerate(self._attachment_payloads, start=1):
-            safe_name = Path(filename).name if filename else f"attachment-{idx}.bin"
-            safe_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", safe_name) or f"attachment-{idx}.bin"
+            raw_name = re.split(r"[/\\]", filename)[-1] if filename else ""
+            safe_name = re.sub(r'[<>:"/\\|?*\x00-\x1f\x7f]', "_", raw_name).strip().rstrip(".")
+            while safe_name.startswith("."):
+                safe_name = "_" + safe_name[1:]
+            if not safe_name:
+                safe_name = f"attachment-{idx}.bin"
+            if safe_name.split(".", 1)[0].upper() in _WINDOWS_RESERVED_NAMES:
+                safe_name = f"_{safe_name}"
+
             target = dest / safe_name
             if target.exists():
                 stem, suffix = target.stem, target.suffix
@@ -129,6 +147,10 @@ class FetchedEmail:
                 while target.exists():
                     target = dest / f"{stem}_{counter}{suffix}"
                     counter += 1
+            try:
+                target.resolve().relative_to(dest)
+            except ValueError as exc:
+                raise FetchError(f"Unsafe attachment filename: {filename!r}") from exc
             target.write_bytes(data)
             saved.append(target)
         return saved
@@ -158,8 +180,7 @@ def save_fetch_cache(
             for idx, item in enumerate(emails, start=1)
         ],
     }
-    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    ensure_private_file(path)
+    write_private_text(path, json.dumps(payload, indent=2) + "\n")
 
 
 def load_fetch_cache(config_dir: Optional[Path] = None) -> Dict[str, object]:
@@ -235,10 +256,16 @@ def _safe_logout(client) -> None:
 
 
 def _quote_mailbox(folder: str) -> str:
+    if any(ch in folder for ch in ("\r", "\n", "\x00")):
+        raise FetchError("Invalid IMAP folder name.")
     cleaned = folder.strip()
-    if cleaned.startswith('"') and cleaned.endswith('"'):
-        return cleaned
-    if any(ch in cleaned for ch in (" ", "[", "]", "(", ")", "{", "}", "%", "*")):
+    if not cleaned:
+        raise FetchError("IMAP folder name cannot be empty.")
+    if len(cleaned) >= 2 and cleaned[0] == '"' and cleaned[-1] == '"':
+        inner = cleaned[1:-1].replace("\\\\", "\\").replace('\\"', '"')
+        escaped = inner.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{escaped}"'
+    if any(ch in cleaned for ch in (" ", "[", "]", "(", ")", "{", "}", "%", "*", '"', "\\")):
         escaped = cleaned.replace("\\", "\\\\").replace('"', '\\"')
         return f'"{escaped}"'
     return cleaned
@@ -337,6 +364,13 @@ def _parse_uid_flags_size(meta_bytes: bytes) -> Tuple[str, bool, bool, int]:
     return uid, seen, flagged, size
 
 
+def _imap_quoted(value: str, label: str) -> str:
+    if any(ch in value for ch in ("\r", "\n", "\x00")):
+        raise FetchError(f"Invalid {label}: control characters are not allowed.")
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
 def _build_search_criteria(
     *,
     unread: bool = False,
@@ -347,11 +381,9 @@ def _build_search_criteria(
     if unread:
         criteria.append("UNSEEN")
     if from_filter:
-        escaped = from_filter.replace('"', '\\"')
-        criteria.extend(["FROM", f'"{escaped}"'])
+        criteria.extend(["FROM", _imap_quoted(from_filter, "from filter")])
     if search_query:
-        escaped = search_query.replace('"', '\\"')
-        criteria.extend(["TEXT", f'"{escaped}"'])
+        criteria.extend(["TEXT", _imap_quoted(search_query, "search query")])
     if not criteria:
         criteria.append("ALL")
     return criteria
@@ -851,25 +883,32 @@ def delete_emails(
 
 def send_local_notification(title: str, body: str) -> bool:
     """Best-effort native notification on Termux, macOS, or Linux (zero dependencies)."""
+    safe_t = sanitize_terminal_text(title)
+    safe_b = sanitize_terminal_text(body)
     try:
         if shutil.which("termux-notification"):
             subprocess.run(
-                ["termux-notification", "--title", title, "--content", body],
+                ["termux-notification", "--title", safe_t, "--content", safe_b],
                 check=False,
                 timeout=5,
             )
             return True
         if sys.platform == "darwin" and shutil.which("osascript"):
-            safe_t = title.replace("\\", "\\\\").replace('"', '\\"')
-            safe_b = body.replace("\\", "\\\\").replace('"', '\\"')
             subprocess.run(
-                ["osascript", "-e", f'display notification "{safe_b}" with title "{safe_t}"'],
+                [
+                    "osascript",
+                    "-e",
+                    "on run argv\n  display notification (item 1 of argv) with title (item 2 of argv)\nend run",
+                    "--",
+                    safe_b,
+                    safe_t,
+                ],
                 check=False,
                 timeout=5,
             )
             return True
         if sys.platform.startswith("linux") and shutil.which("notify-send"):
-            subprocess.run(["notify-send", title, body], check=False, timeout=5)
+            subprocess.run(["notify-send", "--", safe_t, safe_b], check=False, timeout=5)
             return True
     except OSError:
         pass
@@ -908,13 +947,22 @@ def watch_inbox(
             elif as_json:
                 print(json.dumps(item.to_dict()), flush=True)
             else:
-                print(f"[new] UID {item.uid} | {item.sender} | {item.subject}", flush=True)
+                print(
+                    f"[new] UID {item.uid} | {sanitize_terminal_text(item.sender)} | "
+                    f"{sanitize_terminal_text(item.subject)}",
+                    flush=True,
+                )
 
             if notify:
                 send_local_notification(f"New mail: {item.sender}", item.subject)
 
             if exec_cmd:
-                env = dict(os.environ)
+                env = {
+                    k: v
+                    for k, v in os.environ.items()
+                    if k not in ("TMAIL_PASSWORD", "TMAIL_VAULT_PASS", "TMAIL_OAUTH_CLIENT_SECRET")
+                    and not k.startswith("TMAIL_PASSWORD_")
+                }
                 env["TMAIL_NEW_UID"] = item.uid
                 env["TMAIL_NEW_FROM"] = item.sender
                 env["TMAIL_NEW_SUBJECT"] = item.subject

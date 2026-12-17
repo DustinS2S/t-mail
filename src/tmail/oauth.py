@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import http.server
 import json
 import secrets
@@ -86,10 +87,24 @@ def generate_pkce_pair() -> Tuple[str, str]:
     return verifier, challenge
 
 
+def _validate_oauth_url(url: str, label: str) -> str:
+    """Ensure OAuth endpoints use HTTPS (or loopback HTTP for local testing)."""
+    cleaned = url.strip()
+    parsed = urllib.parse.urlparse(cleaned)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if scheme == "https" and parsed.netloc:
+        return cleaned
+    if scheme == "http" and host in ("127.0.0.1", "localhost", "::1"):
+        return cleaned
+    raise OAuthError(f"Unsafe {label}: must use https:// (got {url!r}).")
+
+
 def _post_token(token_url: str, form_data: Dict[str, str]) -> Dict[str, Any]:
+    validated_url = _validate_oauth_url(token_url, "OAuth token URL")
     encoded = urllib.parse.urlencode(form_data).encode("utf-8")
     req = urllib.request.Request(
-        token_url,
+        validated_url,
         data=encoded,
         headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
         method="POST",
@@ -120,9 +135,15 @@ def _run_local_callback_server(expected_state: str, timeout: int = 180) -> Tuple
     class CallbackHandler(http.server.BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802
             parsed = urllib.parse.urlparse(self.path)
+            if parsed.path != "/callback":
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+
             qs = urllib.parse.parse_qs(parsed.query)
             state = (qs.get("state") or [""])[0]
-            if state != expected_state:
+            if not hmac.compare_digest(state, expected_state):
                 result["error"] = "OAuth state mismatch (possible CSRF)."
             elif "error" in qs:
                 result["error"] = (qs.get("error_description") or qs["error"])[0]
@@ -131,13 +152,21 @@ def _run_local_callback_server(expected_state: str, timeout: int = 180) -> Tuple
             else:
                 result["error"] = "Missing authorization code in callback."
 
-            body = (
-                "<html><body style='font-family:sans-serif;padding:2rem;'>"
-                "<h2>t-mail OAuth2 Complete</h2>"
-                "<p>You may close this browser tab and return to your terminal.</p>"
-                "</body></html>"
-            ).encode("utf-8")
-            self.send_response(200)
+            if result["error"]:
+                body = (
+                    "<html><body style='font-family:sans-serif;padding:2rem;'>"
+                    "<h2>t-mail OAuth2 Failed</h2>"
+                    "<p>Authorization could not be completed. Return to your terminal for details.</p>"
+                    "</body></html>"
+                ).encode("utf-8")
+            else:
+                body = (
+                    "<html><body style='font-family:sans-serif;padding:2rem;'>"
+                    "<h2>t-mail OAuth2 Complete</h2>"
+                    "<p>You may close this browser tab and return to your terminal.</p>"
+                    "</body></html>"
+                ).encode("utf-8")
+            self.send_response(400 if result["error"] else 200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -171,6 +200,8 @@ def run_oauth_login(
     final_scope = scope or (preset.scope if preset else "")
     if not final_auth_url or not final_token_url:
         raise OAuthError("OAuth auth_url and token_url are required for custom providers.")
+    final_auth_url = _validate_oauth_url(final_auth_url, "OAuth authorization URL")
+    final_token_url = _validate_oauth_url(final_token_url, "OAuth token URL")
 
     state = secrets.token_urlsafe(24)
     verifier, challenge = generate_pkce_pair()
